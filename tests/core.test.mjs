@@ -19,6 +19,16 @@ test('模板引用不在输入中的图片会阻止运行',()=>{
   assert.throws(()=>planTask(task,{promptTemplate:'参考@图片3，{{prompt}}'}),/不在本次输入/);
   assert.match(planTask(task,{promptTemplate:'{{prompt}}',referenceStyle:'ordinal'}).prompt,/第1张输入图片/);
 });
+
+test('发送提示词手动覆盖原样发送，校验模型顺序编号而非文件夹编号',()=>{
+ const task={errors:[],assets:{图片8:'8.png',图片10:'10.png'},data:{要处理的图片:'图片8',参考图编号:['图片10'],具体要求:'保持@图片8，参考@图片10。',输出比例:'4:5'},override:'修改@图片8，参考@图片10。',sentPromptOverride:'精确采用@图片2的产品替换@图片1中的桌子。'};
+ const plan=planTask(task,{promptTemplate:'{{prompt}}'});
+ assert.equal(plan.prompt,task.sentPromptOverride);assert.equal(plan.hasModelPromptOverride,true);assert.match(plan.autoPrompt,/修改@图片1，参考@图片2/);
+ assert.throws(()=>planTask({...task,sentPromptOverride:'参考@图片10。'},{promptTemplate:'{{prompt}}'}),/不在本次输入/);
+ assert.throws(()=>planTask({...task,sentPromptOverride:'参考第3张输入图片。'},{promptTemplate:'{{prompt}}'}),/不在本次输入/);
+ assert.throws(()=>planTask({...task,sentPromptOverride:'   '},{promptTemplate:'{{prompt}}'}),/不能为空白/);
+ assert.equal(planTask({...task,sentPromptOverride:undefined},{promptTemplate:'{{prompt}}'}).prompt,plan.autoPrompt);
+});
 test('读取六字段 JSON，识别缺图、重复图号和错误正文引用',t=>{
   const dir=sandbox(t);writeFixture(dir);let task=readFolder(dir)[0];assert.deepEqual(task.errors,[]);
   fs.writeFileSync(path.join(dir,'原图','图片1.jpg'),png());

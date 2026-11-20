@@ -34,7 +34,7 @@ internal static class Launcher {
   string status=Health();if(status==null){StartServer();status=Health();}
   var serializer=new JavaScriptSerializer(){MaxJsonLength=Int32.MaxValue};
   var data=serializer.Deserialize<System.Collections.Generic.Dictionary<string,object>>(status);
-  if(data.ContainsKey("apiRevision")&&Convert.ToInt32(data["apiRevision"])==3)return;
+   if(data.ContainsKey("apiRevision")&&Convert.ToInt32(data["apiRevision"])==8)return;
   bool pending=Convert.ToInt32(data["active"])>0;
   var jobs=data["jobs"] as System.Collections.IEnumerable;
   if(jobs!=null)foreach(object item in jobs){var job=item as System.Collections.Generic.Dictionary<string,object>;if(job!=null&&job.ContainsKey("status")&&Convert.ToString(job["status"])=="queued")pending=true;}
@@ -42,7 +42,7 @@ internal static class Launcher {
   Stop();for(int i=0;i<40;i++){if(Health()==null)break;Thread.Sleep(100);}
   if(Health()!=null)throw new Exception("旧版后台尚未退出，请稍后重新启动工作台。");
   StartServer();status=Health();data=serializer.Deserialize<System.Collections.Generic.Dictionary<string,object>>(status);
-  if(!data.ContainsKey("apiRevision")||Convert.ToInt32(data["apiRevision"])!=3)throw new Exception("后台服务版本与启动器不一致，请使用同一目录下的完整新版程序。");
+   if(!data.ContainsKey("apiRevision")||Convert.ToInt32(data["apiRevision"])!=8)throw new Exception("后台服务版本与启动器不一致，请使用同一目录下的完整新版程序。");
  }
  static void OpenWindow(){
   string edge=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),"Microsoft","Edge","Application","msedge.exe");

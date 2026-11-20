@@ -1,21 +1,23 @@
 import {planTask} from '../../lib/task-plan.mjs';
 import {defaultProviders,MODEL_BINDINGS} from '../../lib/catalog.mjs';
+import {LLM_MODEL,DEFAULT_LLM_INSTRUCTION} from '../../lib/llm.mjs';
 import {reportJobs,dashboard} from '../../lib/reporting.mjs';
+import {DEFAULT_RESOLUTION,withResolution,setTaskResolutions} from '../../lib/resolution.mjs';
 export const isDemo=true;
 const root='/示例需求',profiles=defaultProviders();
-let tasks,jobs,hasKey,paused,serial,batches,currentBatchId,minutes,pickerDialog;
+let tasks,jobs,hasKey,paused,serial,batches,currentBatchId,minutes,pickerDialog,defaultResolution,llmEnabled,llmInstruction;
 const names=['客厅_窗帘调整','餐厅_画面扩展'];
 function createTask(i){
  const folderName=names[i<2?0:1],category=i%2?'局部重绘-gpt':'局部重绘-Gemini';
  return{id:'demo-task-'+i,folder:root+'/'+folderName,folderName,fingerprint:'demo-'+i,errors:[],assets:{图片1:'演示主图',图片3:'演示参考图'},data:{任务编号:'T00'+(i%2+1),处理分类:category,要处理的图片:'图片1',参考图编号:['图片3'],具体要求:i%2?'扩图，保持@图片1中的桌子在画面中心，窗帘形状参考@图片3。':'保持@图片1的原视角，将窗帘替换为白色，窗帘形状参考@图片3。',输出比例:i%2?'16:9':null}};
 }
-function provider(t,choice='auto'){return profiles.find(p=>p.id===(choice==='auto'?MODEL_BINDINGS[t.data.处理分类]:choice));}
+function provider(t,choice='auto'){return withResolution(profiles.find(p=>p.id===(t.modelChoice||(choice==='auto'?MODEL_BINDINGS[t.data.处理分类]:choice))),t,defaultResolution);}
 function jobFor(t,choice='auto'){
  const p=provider(t,choice),date=new Date().toISOString();
- return{id:'demo-job-'+(++serial),taskId:t.id,taskNumber:t.data.任务编号,folder:t.folder,folderName:t.folderName,category:t.data.处理分类,provider:p,providerName:p.name,batchId:currentBatchId,submissionCount:1,savedCount:0,status:'queued',createdAt:date,updatedAt:date,plan:planTask(t,p),remoteId:'',resultPath:'',resultCount:0,error:'',canResume:false};
+ return{id:'demo-job-'+(++serial),taskId:t.id,taskNumber:t.data.任务编号,folder:t.folder,folderName:t.folderName,category:t.data.处理分类,provider:p,resolution:p.params.resolution,providerName:p.name,batchId:currentBatchId,submissionCount:1,savedCount:0,status:'queued',createdAt:date,updatedAt:date,plan:planTask(t,p),remoteId:'',resultPath:'',resultCount:0,error:'',llmStatus:'',llmNote:'',llmOriginalPrompt:'',canResume:false};
 }
 function reset(){
- serial=0;hasKey=true;paused=true;tasks=Array.from({length:4},(_,i)=>createTask(i));
+ serial=0;defaultResolution=DEFAULT_RESOLUTION;hasKey=true;paused=true;llmEnabled=false;llmInstruction=DEFAULT_LLM_INSTRUCTION;tasks=Array.from({length:4},(_,i)=>createTask(i));
  minutes=10;currentBatchId='demo-initial';batches=[{id:currentBatchId,name:'示例需求',paths:[root],taskIds:tasks.map(t=>t.id)}];
  const done=jobFor(tasks[0]);Object.assign(done,{status:'completed',remoteId:'demo-remote-001',resultPath:tasks[0].folder+'/AI/T001_01.svg',resultCount:1,savedCount:1});
  const failed=jobFor(tasks[3]);Object.assign(failed,{status:'failed',remoteId:'demo-remote-002',canResume:true,error:'演示：结果下载中断，可点击“继续查询 / 下载”体验恢复。'});jobs=[done,failed];
@@ -24,23 +26,24 @@ reset();
 function progress(){
  const now=Date.now();
  for(const j of jobs){
-  if(!j.started||!['uploading','submitting','polling','saving'].includes(j.status))continue;
-  const time=now-j.started;
-  j.status=time<1200?'uploading':time<2400?'submitting':time<6500?'polling':time<7800?'saving':'completed';
-  if(time>=2400)j.remoteId||='demo-remote-'+j.id;
+  if(!j.started||!['optimizing','uploading','submitting','polling','saving'].includes(j.status))continue;
+  const time=now-j.started,t=j.llmEnabled?time-1200:time;
+  j.status=j.llmEnabled&&time<1200?'optimizing':t<1200?'uploading':t<2400?'submitting':t<6500?'polling':t<7800?'saving':'completed';
+  if(t>=2400)j.remoteId||='demo-remote-'+j.id;
   if(j.status==='completed'){j.resultPath=j.folder+'/AI/'+j.taskNumber+'_演示.svg';j.resultCount=1;j.savedCount=1;j.canResume=false;}
   j.updatedAt=new Date().toISOString();
  }
- if(!paused&&!jobs.some(j=>['uploading','submitting','polling','saving'].includes(j.status))){const next=jobs.find(j=>j.status==='queued');if(next){next.started=now;next.status='uploading';}}
+ if(!paused&&!jobs.some(j=>['optimizing','uploading','submitting','polling','saving'].includes(j.status))){const next=jobs.find(j=>j.status==='queued');if(next){next.started=now;next.status=next.llmEnabled?'optimizing':'uploading';}}
 }
 function snapshot(choice){
  progress();
- return{token:'demo-only',examplePath:root,lastFolderChoice:root,baseUrl:'演示环境',hasKey,credentialNotice:'',batches,currentBatchId,queueCount:jobs.filter(j=>j.status==='queued').length,otherBatchActive:jobs.filter(j=>['queued','uploading','submitting','polling','saving'].includes(j.status)&&!batches.find(b=>b.id===currentBatchId)?.taskIds.includes(j.taskId)).length,concurrency:1,paused,active:jobs.filter(j=>['uploading','submitting','polling','saving'].includes(j.status)).length,providers:profiles,bindings:MODEL_BINDINGS,jobs:[...jobs].reverse().slice(0,300),tasks:tasks.map(t=>{
+ return{defaultResolution,llmEnabled,llmInstruction,llmModel:LLM_MODEL,token:'demo-only',examplePath:root,lastFolderChoice:root,baseUrl:'演示环境',hasKey,credentialNotice:'',batches,currentBatchId,queueCount:jobs.filter(j=>j.status==='queued').length,otherBatchActive:jobs.filter(j=>['queued','optimizing','uploading','submitting','polling','saving'].includes(j.status)&&!batches.find(b=>b.id===currentBatchId)?.taskIds.includes(j.taskId)).length,concurrency:1,paused,active:jobs.filter(j=>['optimizing','uploading','submitting','polling','saving'].includes(j.status)).length,providers:profiles,bindings:MODEL_BINDINGS,jobs:[...jobs].reverse().slice(0,300),tasks:tasks.map(t=>{
   const p=provider(t,choice),plan=planTask(t,p),last=jobs.findLast(j=>j.taskId===t.id),errors=[];
   if(!hasKey)errors.push('请保存虚拟演示配置后体验执行');
   if(plan.ratio&&!p.allowedAspectRatios.includes(plan.ratio))errors.push(p.name+' 不支持该比例');
-  const current=last?.plan.effectivePrompt===plan.effectivePrompt?last:null;
-  return{...t,plan,providerName:p.name,providerId:p.id,configErrors:errors,status:current?.status||(errors.length?'unconfigured':'ready'),latestJob:last||null};
+  const current=last?.plan.effectivePrompt===plan.effectivePrompt&&last?.plan.prompt===plan.prompt?last:null;
+  const resultJob=jobs.findLast(j=>j.taskId===t.id&&j.status==='completed'&&j.resultPath)||null;
+  return{...t,llmChoice:t.llmChoice||'auto',ratioChoice:t.ratioChoice||'auto',resolution:p.params.resolution,plan,providerName:p.name,providerId:p.id,configErrors:errors,status:current?.status||(errors.length?'unconfigured':'ready'),latestJob:last||null,resultJob};
  })};
 }
 function picker(){
@@ -73,27 +76,50 @@ export async function request(route,body){
   if(members.length){currentBatchId='demo-import-'+(batches.length+1);batches.push({id:currentBatchId,name:'示例导入 '+batches.length,paths:chosen,taskIds:members});}
   return{folders:folders.size,added,updated,warnings:folders.size?[]:['请选择演示中的示例目录。']};
  }
+ if(action==='/api/resolution'){const result=setTaskResolutions(tasks,jobs,body);if(body.all)defaultResolution=body.resolution;return result;}
+ if(action==='/api/task-model'){const t=tasks.find(t=>t.id===body.id);if(!t)throw Error('演示任务不存在');if(!profiles.some(p=>p.id===body.model))throw Error('请选择有效的生图模型');if(jobs.some(j=>j.taskId===t.id&&['queued','optimizing','uploading','submitting','polling','saving'].includes(j.status)))throw Error('任务执行中，不能更改模型');t.modelChoice=body.model;return{ok:true};}
+ if(action==='/api/llm-config'){if(body.enabled!==undefined)llmEnabled=body.enabled===true;if(body.instruction!==undefined){if(typeof body.instruction!=='string'||!body.instruction.trim()||body.instruction.length>4000)throw Error('优化指令须为 1–4000 个字符');llmInstruction=body.instruction.trim();}return{ok:true};}
+ if(action==='/api/task-llm'){const t=tasks.find(t=>t.id===body.id);if(!t)throw Error('演示任务不存在');if(!['auto','on','off'].includes(body.choice))throw Error('LLM 选项只能为跟随全局、强制开或强制关');if(jobs.some(j=>j.taskId===t.id&&['queued','optimizing','uploading','submitting','polling','saving'].includes(j.status)))throw Error('任务执行中，不能更改 LLM 设置');t.llmChoice=body.choice;return{ok:true};}
+ if(action==='/api/task-ratio'){const t=tasks.find(t=>t.id===body.id);if(!t)throw Error('演示任务不存在');if(body.ratio!=='auto'&&body.ratio!=='adaptive'&&!/^\d{1,2}:\d{1,2}$/.test(body.ratio||''))throw Error('请选择有效的输出比例');if(jobs.some(j=>j.taskId===t.id&&['queued','optimizing','uploading','submitting','polling','saving'].includes(j.status)))throw Error('任务执行中，不能更改输出比例');t.ratioChoice=body.ratio;return{ok:true};}
+ if(action==='/api/preview-llm'){
+  const t=tasks.find(t=>t.id===body.id);if(!t)throw Error('演示任务不存在');
+  const draft={...t};if(Object.hasOwn(body,'prompt'))draft.override=body.prompt||undefined;if(Object.hasOwn(body,'modelPrompt'))draft.sentPromptOverride=body.modelPrompt||undefined;
+  const plan=planTask(draft,provider(draft,body.modelChoice||'auto'));
+  if(plan.hasModelPromptOverride)return{skipped:true,reason:'手动微调的提示词将原样发送，不做 LLM 优化。',prompt:plan.prompt};
+  return{skipped:false,prompt:plan.prompt+'（演示优化：补充光影与材质描述，未调用真实 LLM）'};
+ }
  if(action==='/api/account'){hasKey=!body.clearKey;return{ok:true};}
  if(action==='/api/start'){
   let added=0;const skipped=[];const choice=body.modelChoice||'auto';
   for(const id of body.ids||[]){const t=tasks.find(t=>t.id===id);if(!t)continue;const last=jobs.findLast(j=>j.taskId===id);
-   if(last&&['queued','uploading','submitting','polling','saving'].includes(last.status)){skipped.push(t.data.任务编号+' 已在模拟队列中');continue;}
+   if(last&&['queued','optimizing','uploading','submitting','polling','saving'].includes(last.status)){skipped.push(t.data.任务编号+' 已在模拟队列中');continue;}
    if(last?.status==='completed'&&!body.force){skipped.push(t.data.任务编号+' 已完成，请在详情中重新生成');continue;}
    if(last?.canResume&&!body.force){skipped.push(t.data.任务编号+' 请先继续查询 / 下载');continue;}
-   if(!hasKey){skipped.push('请保存虚拟配置');continue;}jobs.push(jobFor(t,choice));added++;
+   if(!hasKey){skipped.push('请保存虚拟配置');continue;}
+   const j=jobFor(t,choice);j.llmEnabled=t.llmChoice==='on'?true:t.llmChoice==='off'?false:llmEnabled;
+   if(j.llmEnabled&&!j.plan.hasModelPromptOverride){j.llmOriginalPrompt=j.plan.prompt;j.plan={...j.plan,prompt:j.plan.prompt+'（演示优化：补充光影与材质描述）'};j.llmStatus='optimized';}
+   jobs.push(j);added++;
   }paused=false;progress();return{added,skipped};
  }
  if(action==='/api/pause'){paused=body.paused!==false;return{ok:true};}
  if(action==='/api/resume-job'){const j=jobs.find(j=>j.id===body.id);if(!j?.canResume)throw Error('没有可恢复的模拟任务');Object.assign(j,{status:'saving',started:Date.now()-6600,error:''});paused=false;return{ok:true};}
- if(action==='/api/override'){
+ if(action==='/api/override'||action==='/api/preview-prompt'){
   const t=tasks.find(t=>t.id===body.id);if(!t)throw Error('演示任务不存在');
-  if(jobs.some(j=>j.taskId===t.id&&['queued','uploading','submitting','polling','saving'].includes(j.status)))throw Error('请等待模拟执行结束');
-  const old=t.override;t.override=body.prompt||undefined;try{planTask(t,provider(t));}catch(e){t.override=old;throw e;}return{ok:true};
+  if(action==='/api/override'&&jobs.some(j=>j.taskId===t.id&&['queued','optimizing','uploading','submitting','polling','saving'].includes(j.status)))throw Error('请等待模拟执行结束');
+  if(body.prompt!==undefined&&body.prompt!==null&&typeof body.prompt!=='string')throw Error('执行要求必须为文字');
+  if(body.modelPrompt!==undefined&&body.modelPrompt!==null&&typeof body.modelPrompt!=='string')throw Error('发送提示词必须为文字');
+  const draft={...t};
+  if(Object.hasOwn(body,'prompt'))draft.override=body.prompt||undefined;
+  if(Object.hasOwn(body,'modelPrompt'))draft.sentPromptOverride=body.modelPrompt||undefined;
+  const plan=planTask(draft,provider(draft,body.modelChoice||'auto'));
+  if(action==='/api/preview-prompt')return structuredClone({plan});
+  t.override=draft.override;t.sentPromptOverride=draft.sentPromptOverride;return{ok:true};
  }
- if(action==='/api/batch-remove'){const b=batches.find(b=>b.id===body.batchId);if(!b)throw Error('示例批次不存在');const ids=new Set(body.all?b.taskIds:body.ids||[]),blocked=new Set(jobs.filter(j=>['queued','uploading','submitting','polling','saving'].includes(j.status)).map(j=>j.taskId));let removed=0,skipped=0;b.taskIds=b.taskIds.filter(id=>{if(!ids.has(id))return true;if(blocked.has(id)){skipped++;return true;}removed++;return false;});return{removed,skipped};}
- if(action==='/api/remove'){const count=tasks.length;const blocked=new Set(jobs.filter(j=>['queued','uploading','submitting','polling','saving'].includes(j.status)).map(j=>j.taskId));tasks=tasks.filter(t=>!body.ids?.includes(t.id)||blocked.has(t.id));return{removed:count-tasks.length};}
+ if(action==='/api/batch-remove'){const b=batches.find(b=>b.id===body.batchId);if(!b)throw Error('示例批次不存在');const ids=new Set(body.all?b.taskIds:body.ids||[]),blocked=new Set(jobs.filter(j=>['queued','optimizing','uploading','submitting','polling','saving'].includes(j.status)).map(j=>j.taskId));let removed=0,skipped=0;b.taskIds=b.taskIds.filter(id=>{if(!ids.has(id))return true;if(blocked.has(id)){skipped++;return true;}removed++;return false;});return{removed,skipped};}
+ if(action==='/api/remove'){const count=tasks.length;const blocked=new Set(jobs.filter(j=>['queued','optimizing','uploading','submitting','polling','saving'].includes(j.status)).map(j=>j.taskId));tasks=tasks.filter(t=>!body.ids?.includes(t.id)||blocked.has(t.id));return{removed:count-tasks.length};}
  if(action==='/api/open-folder')return{demo:true};
  throw Error('此操作请在图派本地版使用');
 }
 export const thumbnailUrl=t=>t.folderName===names[0]?'/assets/living-original.svg':'/assets/dining-original.svg';
+export const resultThumbnailUrl=job=>job.folderName===names[0]?'/assets/living-result.svg':'/assets/dining-result.svg';
 export const viewerUrl=(item,job=false)=>'/demo-viewer.html?scene='+encodeURIComponent((item.folderName===names[0]?'living':'dining')+(job?'-result':'-original'));
