@@ -115,12 +115,122 @@ public static class FolderPicker {
    small.Save(output,ImageFormat.Jpeg);
   }
  }
+ // ---- 原图检索：感知哈希（与试点 Python 管线同口径：裁纯色边框 + phash4/8 + dHash） ----
+ static Bitmap LoadScaled(string input,int max) {
+  using(var src=Image.FromFile(input)){
+   double scale=Math.Min(1,(double)max/Math.Max(src.Width,src.Height));
+   var bmp=new Bitmap(Math.Max(1,(int)(src.Width*scale)),Math.Max(1,(int)(src.Height*scale)));
+   using(var g=Graphics.FromImage(bmp)){
+    g.Clear(Color.White);g.InterpolationMode=System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;g.DrawImage(src,0,0,bmp.Width,bmp.Height);
+   }
+   return bmp;
+  }
+ }
+ static double[,] GrayOf(Bitmap bmp) {
+  var data=bmp.LockBits(new Rectangle(0,0,bmp.Width,bmp.Height),ImageLockMode.ReadOnly,PixelFormat.Format24bppRgb);
+  try{
+   int stride=data.Stride;var buf=new byte[stride*bmp.Height];Marshal.Copy(data.Scan0,buf,0,buf.Length);
+   var m=new double[bmp.Height,bmp.Width];
+   for(int y=0;y<bmp.Height;y++)for(int x=0;x<bmp.Width;x++){int i=y*stride+x*3;m[y,x]=(buf[i]+buf[i+1]+buf[i+2])/3.0;}
+   return m;
+  }finally{bmp.UnlockBits(data);}
+ }
+ static double[,] GrayRect(Bitmap work,Rectangle rect,int w,int h) {
+  using(var small=new Bitmap(w,h))
+  using(var g=Graphics.FromImage(small)){
+   g.Clear(Color.White);g.InterpolationMode=System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+   g.DrawImage(work,new Rectangle(0,0,w,h),rect,GraphicsUnit.Pixel);
+   return GrayOf(small);
+  }
+ }
+ static Rectangle TrimRect(double[,] m,int w,int h) {
+  int x0=w,y0=h,x1=-1,y1=-1;
+  for(int y=0;y<h;y++)for(int x=0;x<w;x++){double v=m[y,x];if(v>15&&v<240){if(x<x0)x0=x;if(x>x1)x1=x;if(y<y0)y0=y;if(y>y1)y1=y;}}
+  if(x1<0||(x1-x0+1)<w*0.5||(y1-y0+1)<h*0.5)return new Rectangle(0,0,w,h);
+  return Rectangle.FromLTRB(x0,y0,x1+1,y1+1);
+ }
+ static readonly Dictionary<int,double[,]> DctCache=new Dictionary<int,double[,]>();
+ static double[,] DctMatrix(int n) {
+  lock(DctCache){
+   double[,] c;if(DctCache.TryGetValue(n,out c))return c;
+   c=new double[n,n];
+   for(int k=0;k<n;k++){double f=k==0?Math.Sqrt(1.0/n):Math.Sqrt(2.0/n);for(int i=0;i<n;i++)c[k,i]=f*Math.Cos(Math.PI*(i+0.5)*k/n);}
+   DctCache[n]=c;return c;
+  }
+ }
+ static double[,] Dct2(double[,] p,int n) {
+  var c=DctMatrix(n);var t=new double[n,n];var r=new double[n,n];
+  for(int k=0;k<n;k++)for(int j=0;j<n;j++){double s=0;for(int i=0;i<n;i++)s+=c[k,i]*p[i,j];t[k,j]=s;}
+  for(int k=0;k<n;k++)for(int j=0;j<n;j++){double s=0;for(int i=0;i<n;i++)s+=t[k,i]*c[j,i];r[k,j]=s;}
+  return r;
+ }
+ static string HexBits(bool[] bits) {
+  ulong v=0;foreach(bool b in bits)v=(v<<1)|(b?1ul:0ul);
+  return v.ToString("x"+(bits.Length/4));
+ }
+ static string PhashSize(Bitmap work,Rectangle rect,int hs) {
+  int n=hs*4;var d=Dct2(GrayRect(work,rect,n,n),n);
+  var block=new double[hs*hs];int idx=0;
+  for(int y=0;y<hs;y++)for(int x=0;x<hs;x++)block[idx++]=d[y,x];
+  var sorted=(double[])block.Clone();Array.Sort(sorted);
+  double med=sorted.Length%2==1?sorted[sorted.Length/2]:(sorted[sorted.Length/2-1]+sorted[sorted.Length/2])/2;
+  var bits=new bool[hs*hs];for(int i=0;i<bits.Length;i++)bits[i]=block[i]>med;
+  return HexBits(bits);
+ }
+ static string DhashOf(Bitmap work,Rectangle rect) {
+  var m=GrayRect(work,rect,9,8);var bits=new bool[64];int idx=0;
+  for(int y=0;y<8;y++)for(int x=0;x<8;x++)bits[idx++]=m[y,x]>m[y,x+1];
+  return HexBits(bits);
+ }
+ static object Phash(string input) {
+  using(var work=LoadScaled(input,1024)){
+   var rect=TrimRect(GrayOf(work),work.Width,work.Height);
+   return new Dictionary<string,object>{
+    {"phash4",PhashSize(work,rect,4)},{"phash8",PhashSize(work,rect,8)},{"dhash",DhashOf(work,rect)},
+    {"width",work.Width},{"height",work.Height}
+   };
+  }
+ }
+ // ---- 原图落盘：EXIF 摆正 + 只缩不放 + 白底 + JPEG 质量参数（去元数据） ----
+ static Bitmap ApplyOrientation(Image src,int o) {
+  var bmp=new Bitmap(src.Width,src.Height);
+  using(var g=Graphics.FromImage(bmp)){g.Clear(Color.White);g.DrawImage(src,0,0,src.Width,src.Height);}
+  switch(o){
+   case 2:bmp.RotateFlip(RotateFlipType.RotateNoneFlipX);break;
+   case 3:bmp.RotateFlip(RotateFlipType.Rotate180FlipNone);break;
+   case 4:bmp.RotateFlip(RotateFlipType.RotateNoneFlipY);break;
+   case 5:bmp.RotateFlip(RotateFlipType.RotateNoneFlipX);bmp.RotateFlip(RotateFlipType.Rotate90FlipNone);break;
+   case 6:bmp.RotateFlip(RotateFlipType.Rotate90FlipNone);break;
+   case 7:bmp.RotateFlip(RotateFlipType.RotateNoneFlipX);bmp.RotateFlip(RotateFlipType.Rotate270FlipNone);break;
+   case 8:bmp.RotateFlip(RotateFlipType.Rotate270FlipNone);break;
+  }
+  return bmp;
+ }
+ static object ToJpg(string input,string output,int maxEdge,long quality) {
+  using(var src=Image.FromFile(input)){
+   int orient=1;try{if(Array.IndexOf(src.PropertyIdList,0x0112)>=0)orient=src.GetPropertyItem(0x0112).Value[0];}catch{}
+   using(var oriented=ApplyOrientation(src,orient)){
+    double scale=Math.Min(1,(double)maxEdge/Math.Max(oriented.Width,oriented.Height));
+    int w=Math.Max(1,(int)(oriented.Width*scale)),h=Math.Max(1,(int)(oriented.Height*scale));
+    using(var bmp=new Bitmap(w,h))
+    using(var g=Graphics.FromImage(bmp)){
+     g.Clear(Color.White);g.InterpolationMode=System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;g.DrawImage(oriented,0,0,w,h);
+     ImageCodecInfo jpeg=null;foreach(var e in ImageCodecInfo.GetImageEncoders())if(e.MimeType=="image/jpeg")jpeg=e;
+     var ep=new EncoderParameters(1);ep.Param[0]=new EncoderParameter(System.Drawing.Imaging.Encoder.Quality,quality);
+     bmp.Save(output,jpeg,ep);
+    }
+    return new Dictionary<string,object>{{"width",w},{"height",h},{"bytes",new FileInfo(output).Length}};
+   }
+  }
+ }
  [STAThread] static int Main(string[] args) {
   Console.SetOut(new StreamWriter(Console.OpenStandardOutput(),new UTF8Encoding(false)){AutoFlush=true});
   if(args.Length>0&&args[0]=="--self-test"){Console.Write("NATIVE_FOLDER_PICKER_READY");return 0;}
   try{
    if(args.Length>0&&args[0]=="--desktop-info"){Console.Write(DesktopInfo());return 0;}
    if(args.Length==3&&args[0]=="--thumbnail"){Thumbnail(args[1],args[2]);return 0;}
+   if(args.Length==2&&args[0]=="--phash"){Console.Write(Json(Phash(args[1])));return 0;}
+   if(args.Length==5&&args[0]=="--tojpg"){Console.Write(Json(ToJpg(args[1],args[2],int.Parse(args[3]),long.Parse(args[4]))));return 0;}
    if(args.Length==2&&args[0]=="--open-folder"){
     if(!Directory.Exists(args[1]))throw new IOException();
     long result=ShellExecute(IntPtr.Zero,"open",Path.GetFullPath(args[1]),null,null,1).ToInt64();
