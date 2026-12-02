@@ -161,4 +161,7 @@ export async function request(route,body){
 }
 export const thumbnailUrl=t=>t.folderName===names[0]?'/assets/living-original.svg':'/assets/dining-original.svg';
 export const resultThumbnailUrl=job=>job.folderName===names[0]?'/assets/living-result.svg':'/assets/dining-result.svg';
-export const viewerUrl=(item,job=false)=>'/demo-viewer.html?scene='+encodeURIComponent((item.folderName===names[0]?'living':'dining')+(job?'-result':'-original'));
+export const viewerUrl=(t,job=false)=>job?`/viewer?job=${encodeURIComponent(t.id)}`:`/viewer?task=${encodeURIComponent(t.id)}&image=${encodeURIComponent(t.data.要处理的图片)}`;
+export const resultImageUrl=resultThumbnailUrl;
+export const comparisonImageUrl=thumbnailUrl;
+export const sourceImageUrl=thumbnailUrl;

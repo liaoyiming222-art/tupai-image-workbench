@@ -1,4 +1,4 @@
-import {isDemo,request,thumbnailUrl,resultThumbnailUrl,viewerUrl} from './transport.mjs';
+import {isDemo,request,thumbnailUrl,resultThumbnailUrl,viewerUrl,resultImageUrl,comparisonImageUrl,sourceImageUrl} from './transport.mjs';
 const $ = (s, root=document) => root.querySelector(s);
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const labels = {ready:'待执行',invalid:'待修正',unconfigured:'待配置',queued:'排队中',optimizing:'优化中',uploading:'上传中',submitting:'提交中',polling:'生成中',saving:'保存中',completed:'已完成',failed:'失败',uncertain:'待核对',missing:'结果缺失',cancelled:'已取消排队'};
@@ -557,7 +557,7 @@ function updatePreviewNav(){
 }
 function preloadNextResult(){
   const next=previewSequence[previewIndex+1];
-  if(next?.job?.resultPath){const image=new Image();image.src='/api/result?job='+encodeURIComponent(next.job.id);}
+  if(next?.job?.resultPath){const image=new Image();image.src=resultImageUrl(next.job);}
 }
 function showPreview({jobId,taskId,image},opener){
   const j=jobId?[...state.jobs,...historyJobs].find(j=>j.id===jobId):null;
@@ -568,9 +568,9 @@ function showPreview({jobId,taskId,image},opener){
   previewMode='fit';preview.querySelector('.preview-zoom').textContent='';previewReady(false);previewError.hidden=false;previewError.textContent='正在加载图片…';previewImage.hidden=true;
   previewImage.onload=()=>{if(request!==previewRequest)return;previewImage.hidden=false;previewError.hidden=!comparisonFailed;if(comparisonFailed)previewError.textContent='任务主图不可访问，当前仅显示生成结果。';compareVisible(comparisonReady);previewReady(true);scalePreview(0);preloadNextResult();};
   previewImage.onerror=()=>{if(request!==previewRequest)return;compareVisible(false);previewImage.hidden=true;previewReady(false);previewError.hidden=false;previewError.textContent='图片不可访问，可能已移动、重命名或删除。请检查记录中的原路径与文件是否存在。';};
-  if(jobId){const original=new Image();original.onload=()=>{if(request!==previewRequest||!preview.open)return;comparisonReady=true;compareOriginal.src=original.src;if(!previewImage.hidden)compareVisible(true);};original.onerror=()=>{if(request!==previewRequest||!preview.open)return;comparisonFailed=true;compareVisible(false);if(!previewImage.hidden){previewError.hidden=false;previewError.textContent='任务主图不可访问，当前仅显示生成结果。';}};original.src='/api/job-image?job='+encodeURIComponent(jobId);}
+  if(jobId){const original=new Image();original.onload=()=>{if(request!==previewRequest||!preview.open)return;comparisonReady=true;compareOriginal.src=original.src;if(!previewImage.hidden)compareVisible(true);};original.onerror=()=>{if(request!==previewRequest||!preview.open)return;comparisonFailed=true;compareVisible(false);if(!previewImage.hidden){previewError.hidden=false;previewError.textContent='任务主图不可访问，当前仅显示生成结果。';}};original.src=comparisonImageUrl(j||{id:jobId});}
   if(!preview.open){rememberTaskPosition(preview,opener);preview.showModal();}
-  previewImage.src=jobId?'/api/result?job='+encodeURIComponent(jobId):'/api/image?task='+encodeURIComponent(taskId)+'&image='+encodeURIComponent(image);
+  previewImage.src=jobId?resultImageUrl(j||{id:jobId}):sourceImageUrl(t||{id:taskId},image);
   if(jobId){previewJobId=jobId;refreshPreviewSequence();}
   else{previewJobId=null;previewSequence=[];previewIndex=-1;updatePreviewNav();}
 }

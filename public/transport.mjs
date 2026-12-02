@@ -6,3 +6,6 @@ export async function request(route,body,token){
 export const thumbnailUrl=t=>`/api/thumbnail?task=${encodeURIComponent(t.id)}&image=${encodeURIComponent(t.data.要处理的图片)}&v=${encodeURIComponent(t.fingerprint)}`;
 export const resultThumbnailUrl=job=>`/api/result-thumbnail?job=${encodeURIComponent(job.id)}&v=${encodeURIComponent(job.updatedAt||job.id)}`;
 export const viewerUrl=(t,job=false)=>job?`/viewer?job=${encodeURIComponent(t.id)}`:`/viewer?task=${encodeURIComponent(t.id)}&image=${encodeURIComponent(t.data.要处理的图片)}`;
+export const resultImageUrl=job=>'/api/result?job='+encodeURIComponent(job.id);
+export const comparisonImageUrl=job=>'/api/job-image?job='+encodeURIComponent(job.id);
+export const sourceImageUrl=(task,image)=>'/api/image?task='+encodeURIComponent(task.id)+'&image='+encodeURIComponent(image);

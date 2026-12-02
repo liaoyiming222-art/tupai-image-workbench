@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import {request,viewerUrl,thumbnailUrl,resultThumbnailUrl,isDemo} from '../demo/src/transport.mjs';
+import {request,viewerUrl,thumbnailUrl,resultThumbnailUrl,resultImageUrl,comparisonImageUrl,sourceImageUrl,isDemo} from '../demo/src/transport.mjs';
 test('演示版模拟队列、暂停恢复、编号转换和重置，不发出网络请求',async()=>{
  const originalFetch=globalThis.fetch,originalNow=Date.now;let now=originalNow();Date.now=()=>now;
  globalThis.fetch=()=>{throw Error('演示版不得访问网络');};
@@ -16,7 +16,11 @@ test('演示版模拟队列、暂停恢复、编号转换和重置，不发出�
   await request('/api/pause',{paused:true});now+=9000;s=await request('/api/state');assert.ok(s.jobs.some(j=>j.status==='completed'));assert.ok(s.jobs.some(j=>j.status==='queued'));assert.equal(s.active,0);
   await request('/api/pause',{paused:false});s=await request('/api/state');assert.equal(s.active,1);now+=9000;await request('/api/state');
   const failed=s.jobs.find(j=>j.canResume);await request('/api/resume-job',{id:failed.id});now+=2000;s=await request('/api/state');assert.equal(s.jobs.find(j=>j.id===failed.id).status,'completed');
-  assert.match(viewerUrl(s.jobs[0],true),/^\/demo-viewer.html\?scene=/);assert.match(thumbnailUrl(s.tasks[0]),/^\/assets\//);
+  assert.match(viewerUrl(s.jobs[0],true),/^\/viewer\?job=/);
+  const resumed=s.jobs.find(job=>job.id===failed.id);
+  assert.equal(resultImageUrl(resumed),'/assets/dining-result.svg');
+  assert.equal(comparisonImageUrl(resumed),'/assets/dining-original.svg');
+  assert.equal(sourceImageUrl(s.tasks[0]),thumbnailUrl(s.tasks[0]));
   await request('/api/demo-reset',{});s=await request('/api/state');assert.equal(s.jobs.length,2);
   await assert.rejects(request('/api/override',{id:s.tasks[1].id,prompt:'参考@图片99。'}),/不在本次输入/);
  }finally{globalThis.fetch=originalFetch;Date.now=originalNow;}
