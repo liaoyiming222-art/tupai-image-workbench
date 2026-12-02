@@ -10,13 +10,13 @@ const base=path.resolve('test-output');fs.mkdirSync(base,{recursive:true});
 async function until(fn){for(let i=0;i<250;i++){const value=await fn();if(value)return value;await new Promise(r=>setTimeout(r,30));}throw new Error('等待任务超时');}
 async function setup(t,actualKeys=false){
   const dir=fs.mkdtempSync(path.join(base,'integration-')),requests=[],submits=[],queries=[],downloads=[];
-  let root='',failDownload=false,failSubmission=false;
+  let root='',failDownload=false,failSubmission=false,pendingQuery=false,uploadGate=null;
   const mock=http.createServer(async(req,res)=>{
     const chunks=[];for await(const c of req)chunks.push(c);const raw=Buffer.concat(chunks).toString();
     requests.push({url:req.url,key:req.headers.authorization,raw});
     res.setHeader('Content-Type','application/json');
-    if(req.url==='/openapi/v2/media/upload/binary'){res.end(JSON.stringify({code:0,data:{download_url:`${root}/input/${requests.length}`,fileName:`uploads/${requests.length}.png`}}));return;}
-    if(req.url==='/openapi/v2/query'){queries.push(JSON.parse(raw));res.end(JSON.stringify({status:'SUCCESS',results:[{url:root+'/image.png',outputType:'png'}]}));return;}
+    if(req.url==='/openapi/v2/media/upload/binary'){await uploadGate;res.end(JSON.stringify({code:0,data:{download_url:`${root}/input/${requests.length}`,fileName:`uploads/${requests.length}.png`}}));return;}
+    if(req.url==='/openapi/v2/query'){queries.push(JSON.parse(raw));res.end(JSON.stringify(pendingQuery?{status:'RUNNING'}:{status:'SUCCESS',results:[{url:root+'/image.png',outputType:'png'}]}));return;}
     if(req.url==='/image.png'){downloads.push(req.url);if(failDownload){res.writeHead(503);res.end('{}');}else{res.setHeader('Content-Type','image/png');res.end(png());}return;}
     if(req.url.startsWith('/openapi/v2/')){submits.push({url:req.url,key:req.headers.authorization,body:JSON.parse(raw)});if(failSubmission){res.writeHead(503);res.end('{}');}else res.end(JSON.stringify({taskId:String(submits.length),status:'RUNNING'}));return;}
     res.writeHead(404);res.end('{}');
@@ -31,8 +31,158 @@ async function setup(t,actualKeys=false){
   assert.equal(app.snapshot().hasKey,true);
   assert.doesNotMatch(JSON.stringify(app.snapshot()),/shared-test-key|keyCipher|credentialCipher/);
   assert.doesNotMatch(fs.readFileSync(path.join(dir,'data','state.json'),'utf8'),/shared-test-key/);
-  return{dir,app,url,call,submits,queries,requests,downloads,setDownloadFailure:v=>{failDownload=v;},setSubmissionFailure:v=>{failSubmission=v;}};
+  return{dir,app,url,call,submits,queries,requests,downloads,setUploadGate:v=>{uploadGate=v;},setDownloadFailure:v=>{failDownload=v;},setSubmissionFailure:v=>{failSubmission=v;},setPendingQuery:v=>{pendingQuery=v;}};
 }
+
+test('旧版未提交的优化任务恢复原提示词，仅调用生图接口',async t=>{
+ const ctx=await setup(t),folder=path.join(ctx.dir,'需求');
+ writeFixture(folder);
+ await ctx.call('/api/import',{paths:[folder]});
+ const [task]=ctx.app.snapshot().tasks;
+ ctx.app.state().concurrency=0;
+ await ctx.call('/api/start',{ids:[task.id]});
+ const legacy=structuredClone(ctx.app.state()),job=legacy.jobs[0];
+ legacy.concurrency=1;
+ legacy.llmEnabled=true;
+ legacy.tasks[task.id].llmChoice='on';
+ job.status='optimizing';
+ job.llmOriginalPrompt=job.plan.prompt;
+ job.plan.prompt+='（旧优化结果）';
+ const dataDir=path.join(ctx.dir,'legacy');
+ fs.mkdirSync(dataDir);
+ fs.writeFileSync(path.join(dataDir,'state.json'),JSON.stringify(legacy));
+ const app=createApp({dataDir,baseUrl:legacy.baseUrl,keyResolver:()=> 'shared-test-key',pollInterval:10});
+ await new Promise(r=>app.server.listen(0,'127.0.0.1',r));
+ const base='http://127.0.0.1:'+app.server.address().port;
+ const post=(route,body)=>fetch(base+route,{method:'POST',headers:{'X-Local-Token':app.snapshot().token,'Content-Type':'application/json'},body:JSON.stringify(body)});
+ try{
+  const preview=await post('/api/preview-llm',{id:task.id});
+  assert.equal(preview.status,404);
+  await preview.json();
+  assert.equal(app.snapshot().paused,true);
+  assert.equal(app.snapshot().queueCount,1);
+  const resume=await post('/api/pause',{paused:false});
+  assert.equal(resume.status,200);
+  await resume.json();
+  await until(()=>app.snapshot().jobs[0]?.status==='completed');
+  assert.equal(ctx.submits.length,1);
+  assert.equal(ctx.submits[0].body.prompt,job.llmOriginalPrompt);
+  assert.ok(ctx.requests.every(row=>row.url.startsWith('/openapi/v2/')||row.url==='/image.png'));
+ }finally{await app.close();}
+});
+
+test('两条任务可并发提交，暂停拦住上传中的提交，单项优先执行保持全局暂停',async t=>{
+ const ctx=await setup(t),folders=['A','B','C','D'].map(name=>path.join(ctx.dir,name));
+ folders.forEach(folder=>writeFixture(folder));
+ await ctx.call('/api/import',{paths:folders});
+ const tasks=folders.map(folder=>ctx.app.snapshot().tasks.find(task=>task.folder===folder));
+ let releaseUploads;
+ ctx.setUploadGate(new Promise(resolve=>{releaseUploads=resolve;}));
+ ctx.setPendingQuery(true);
+ try{
+  await ctx.call('/api/start',{ids:tasks.map(task=>task.id)});
+  await until(()=>ctx.requests.filter(row=>row.url.includes('/media/upload')).length===2);
+  await ctx.call('/api/pause',{paused:true});
+ }finally{releaseUploads();}
+ await until(()=>ctx.app.snapshot().active===0);
+ assert.equal(ctx.submits.length,0);
+ assert.equal(ctx.app.snapshot().queueCount,4);
+ const duplicate=await ctx.call('/api/start',{ids:[tasks[0].id]});
+ assert.equal(duplicate.data.added,0);
+ assert.equal(ctx.app.snapshot().paused,true);
+ const cancel=ctx.app.snapshot().tasks.find(task=>task.id===tasks[3].id);
+ assert.equal(cancel.canCancelQueued,true);
+ await ctx.call('/api/queued-task',{id:cancel.latestJob.id,action:'cancel'});
+ assert.equal(ctx.app.snapshot().tasks.find(task=>task.id===cancel.id).status,'ready');
+ assert.equal((await ctx.call('/api/override',{id:cancel.id,prompt:'保留@图片1的角度，换成白色窗帘。'})).status,200);
+ const first=ctx.app.snapshot().tasks.find(task=>task.id===tasks[0].id);
+ await ctx.call('/api/queued-task',{id:first.latestJob.id,action:'prioritize'});
+ await ctx.call('/api/start',{ids:[cancel.id],single:true});
+ await until(()=>ctx.submits.length===2&&new Set(ctx.queries.map(row=>row.taskId)).size===2);
+ assert.equal(ctx.app.snapshot().active,2);
+ assert.equal(ctx.app.snapshot().paused,true);
+ assert.equal(ctx.app.snapshot().queueCount,2);
+ ctx.setPendingQuery(false);
+ await until(()=>ctx.app.snapshot().active===0);
+ assert.equal(ctx.submits.length,2);
+ assert.equal(ctx.app.snapshot().queueCount,2);
+ await ctx.call('/api/pause',{paused:false});
+ await until(()=>ctx.submits.length===4&&ctx.app.snapshot().active===0);
+});
+
+test('默认2K，批量及单独清晰度持久化，两个模型提交真实参数且排队快照不被修改',async t=>{
+ const ctx=await setup(t),folders=['A','B','C','D'].map(n=>path.join(ctx.dir,n));
+ folders.forEach((folder,i)=>writeFixture(folder,{category:i===1?'局部重绘-gpt':'局部重绘-Gemini'}));
+ const json=fs.readFileSync(path.join(folders[0],'作图需求.json'),'utf8');
+ await ctx.call('/api/import',{paths:folders.slice(0,3)});
+ let rows=ctx.app.snapshot().tasks;assert.ok(rows.every(t=>t.resolution==='2k'));
+ const a=rows.find(t=>t.folder===folders[0]).id,b=rows.find(t=>t.folder===folders[1]).id;
+ assert.equal((await ctx.call('/api/resolution',{all:true,resolution:'4k'})).data.updated,3);
+ assert.equal((await ctx.call('/api/resolution',{ids:[a],resolution:'1k'})).data.updated,1);
+ await ctx.call('/api/import',{paths:[folders[0]]});assert.equal(ctx.app.snapshot().tasks.find(t=>t.id===a).resolution,'1k');
+ assert.equal((await ctx.call('/api/resolution',{all:true,resolution:'8k'})).status,400);
+ assert.equal((await ctx.call('/api/resolution',{ids:[a,'missing'],resolution:'2k'})).status,400);
+ assert.equal(ctx.app.snapshot().tasks.find(t=>t.id===a).resolution,'1k');
+ ctx.setPendingQuery(true);await ctx.call('/api/start',{ids:[a,b]});
+ await until(()=>ctx.submits.length===2&&ctx.app.snapshot().jobs.every(j=>j.status==='polling'));
+  assert.equal(ctx.submits.find(s=>s.url.includes('nb21-official')).body.resolution,'1k');
+  assert.equal(ctx.submits.find(s=>s.url.includes('image-g-2.5')).body.resolution,'4k');
+ const changed=await ctx.call('/api/resolution',{all:true,resolution:'2k'});assert.deepEqual(changed.data,{updated:1,skipped:2});
+ assert.deepEqual(ctx.app.snapshot().jobs.map(j=>j.resolution).sort(),['1k','4k']);
+ ctx.setPendingQuery(false);await until(()=>ctx.app.snapshot().jobs.every(j=>j.status==='completed'));
+ await ctx.call('/api/import',{paths:[folders[3]]});assert.equal(ctx.app.snapshot().tasks.find(t=>t.folder===folders[3]).resolution,'2k');
+ const reopened=createApp({dataDir:path.join(ctx.dir,'data'),keyResolver:()=> 'shared-test-key'});
+ try{
+ assert.equal(reopened.snapshot().defaultResolution,'2k');assert.equal(reopened.snapshot().tasks.find(t=>t.id===a).resolution,'1k');
+ assert.deepEqual(reopened.snapshot().jobs.map(j=>j.resolution).sort(),['1k','4k']);
+ assert.equal(fs.readFileSync(path.join(folders[0],'作图需求.json'),'utf8'),json);
+ }finally{await reopened.close();}
+});
+
+test('提示词草稿预览不保存、双编辑原子保存、重生成实际发出新提示词且历史快照独立',async t=>{
+ const ctx=await setup(t),folder=path.join(ctx.dir,'微调');writeFixture(folder);
+ const original=fs.readFileSync(path.join(folder,'作图需求.json'),'utf8');
+ await ctx.call('/api/import',{paths:[folder]});const id=ctx.app.snapshot().tasks[0].id;
+ const draft='保持@图片1的原视角，参考@图片3，把窗帘改成白色。';
+ const preview=await ctx.call('/api/preview-prompt',{id,prompt:draft,modelPrompt:null,modelChoice:'gpt'});
+ assert.equal(preview.status,200);assert.match(preview.data.plan.prompt,/把窗帘改成白色/);assert.match(preview.data.plan.prompt,/@图片2/);
+ assert.equal(ctx.app.state().tasks[id].override,undefined);assert.doesNotMatch(JSON.stringify(preview.data),/"file":/);
+ const final='保持@图片1，按照@图片2的形状，仅修改白色窗帘。';
+ assert.equal((await ctx.call('/api/override',{id,prompt:draft,modelPrompt:final,modelChoice:'gpt'})).status,200);
+ assert.equal(ctx.app.snapshot().tasks[0].plan.prompt,final);
+ assert.equal((await ctx.call('/api/override',{id,prompt:'参考@图片99',modelPrompt:null})).status,400);
+ assert.equal(ctx.app.state().tasks[id].override,draft);assert.equal(ctx.app.state().tasks[id].sentPromptOverride,final);
+ assert.equal((await ctx.call('/api/override',{id,modelPrompt:42})).status,400);
+ ctx.setPendingQuery(true);await ctx.call('/api/start',{ids:[id],modelChoice:'gpt'});
+ await until(()=>ctx.submits.length===1&&ctx.app.snapshot().jobs[0].status==='polling');
+ assert.equal(ctx.submits[0].body.prompt,final);
+ assert.equal((await ctx.call('/api/override',{id,modelPrompt:'新的@图片1'})).status,400);
+ ctx.setPendingQuery(false);await until(()=>ctx.app.snapshot().jobs[0].status==='completed');
+ const first=ctx.app.snapshot().jobs[0];assert.equal(first.plan.prompt,final);
+ await ctx.call('/api/import',{paths:[folder]});assert.equal(ctx.app.state().tasks[id].sentPromptOverride,final);
+ const next='保持@图片1，参考@图片3，把窗帘改成米色。';
+ await ctx.call('/api/override',{id,prompt:next});assert.equal(ctx.app.snapshot().tasks[0].plan.prompt,final);
+ const cleared=await ctx.call('/api/override',{id,modelPrompt:null});assert.equal(cleared.data.plan.hasModelPromptOverride,false);assert.match(cleared.data.plan.prompt,/米色/);
+ await ctx.call('/api/start',{ids:[id],modelChoice:'gpt',force:true});await until(()=>ctx.submits.length===2&&ctx.app.snapshot().jobs[0].status==='completed');
+ assert.equal(ctx.submits[1].body.prompt,cleared.data.plan.prompt);assert.match(ctx.submits[1].body.prompt,/@图片2/);
+ assert.equal(ctx.app.snapshot().jobs.find(j=>j.id===first.id).plan.prompt,final);
+ await ctx.call('/api/import',{paths:[folder]});assert.equal(ctx.app.state().tasks[id].override,next);
+ const result=ctx.app.snapshot().tasks[0].resultJob;assert.ok(result);assert.doesNotMatch(JSON.stringify(result),/credentialCipher|keyCipher/);
+ assert.equal(fs.readFileSync(path.join(folder,'作图需求.json'),'utf8'),original);
+ const thumb=await fetch(ctx.url+'/api/result-thumbnail?job='+result.id);assert.equal(thumb.status,200);assert.match(thumb.headers.get('content-type'),/image\/(jpeg|svg\+xml)/);assert.ok((await thumb.arrayBuffer()).byteLength<20000);
+ ctx.app.state().jobs.push({...ctx.app.state().jobs.at(-1),id:'new-failed',status:'failed',resultPath:''});assert.equal(ctx.app.snapshot().tasks[0].resultJob.id,result.id);
+ const root=await createApp({dataDir:path.join(ctx.dir,'data'),keyResolver:()=> 'shared-test-key'});try{assert.equal(root.snapshot().tasks[0].plan.effectivePrompt,next);}finally{await root.close();}
+});
+
+test('结果缩略图拒绝需求文件夹外的路径与不存在结果，不泄露原始文件',async t=>{
+ const ctx=await setup(t),folder=path.join(ctx.dir,'安全结果');writeFixture(folder);
+ await ctx.call('/api/import',{paths:[folder]});const task=ctx.app.snapshot().tasks[0];fs.mkdirSync(path.join(folder,'AI'),{recursive:true});
+ const outside=path.join(ctx.dir,'outside.png');fs.writeFileSync(outside,png());
+ ctx.app.state().jobs.push({id:'outside',taskId:task.id,folder,provider:ctx.app.state().providers[0],plan:task.plan,status:'completed',resultPath:outside});
+ assert.equal(ctx.app.snapshot().tasks[0].resultJob,null);
+ assert.equal((await fetch(ctx.url+'/api/result-thumbnail?job=outside')).status,400);
+ assert.equal((await fetch(ctx.url+'/api/result-thumbnail?job=missing')).status,400);
+});
 test('完整链路：两类任务共享 Key、编号转换、null 自适应、正确文件夹回存、版本保护',async t=>{
   const ctx=await setup(t,true),a=path.join(ctx.dir,'需求A'),b=path.join(ctx.dir,'需求B');
   writeFixture(a);writeFixture(b,{category:'局部重绘-gpt',ratio:'4:5'});
@@ -43,8 +193,9 @@ test('完整链路：两类任务共享 Key、编号转换、null 自适应、�
   assert.equal((await ctx.call('/api/start',{ids:tasks.map(t=>t.id)})).data.added,2);
   await until(()=>ctx.app.snapshot().jobs.length===2&&ctx.app.snapshot().jobs.every(j=>j.status==='completed')).catch(error=>{error.message+=' '+JSON.stringify(ctx.app.snapshot().jobs.map(j=>({status:j.status,error:j.error})));throw error;});
   assert.equal(ctx.submits.length,2);
-  const nano=ctx.submits.find(r=>r.url==='/openapi/v2/rhart-image-n-g31-flash/image-to-image'),gpt=ctx.submits.find(r=>r.url==='/openapi/v2/rhart-image-g-2/image-to-image');assert.ok(nano);assert.ok(gpt);
+  const nano=ctx.submits.find(r=>r.url==='/openapi/v2/rhart-image-n-nb21-official/image-to-image'),gpt=ctx.submits.find(r=>r.url==='/openapi/v2/rhart-image-g-2.5/sunburst/image-to-image');assert.ok(nano);assert.ok(gpt);
   assert.ok(ctx.submits.every(row=>row.key==='Bearer shared-test-key'));
+  assert.ok(ctx.submits.every(row=>row.body.resolution==='2k'));
   assert.ok(ctx.requests.filter(row=>row.url.startsWith('/openapi/v2/')).every(row=>row.key==='Bearer shared-test-key'));
   assert.equal(nano.body.imageUrls.length,2);assert.match(nano.body.prompt,/@图片2/);assert.doesNotMatch(nano.body.prompt,/@图片3/);
   for(const field of ['aspectRatio','aspect_ratio','ratio'])assert.equal(field in nano.body,false);
@@ -55,7 +206,9 @@ test('完整链路：两类任务共享 Key、编号转换、null 自适应、�
   assert.equal((await ctx.call('/api/start',{ids:[first.id]})).data.added,0);
   assert.equal((await ctx.call('/api/start',{ids:[first.id],force:true})).data.added,1);
   await until(()=>ctx.app.snapshot().jobs[0].status==='completed'&&ctx.submits.length===3);
-  assert.ok(fs.existsSync(path.join(a,'AI','T001_02.png')));
+  assert.ok(fs.existsSync(path.join(a,'AI','T001_01.png')));
+  assert.equal(fs.existsSync(path.join(a,'AI','T001_02.png')),false);
+  assert.equal(path.basename(ctx.app.snapshot().jobs[0].resultPath),'T001_01.png');
   const page=await(await fetch(ctx.url)).text();assert.doesNotMatch(page,/<img\b/);assert.match(page,/app.js/);
   assert.equal((await fetch(ctx.url+'/app.js')).status,200);
   const picked=await ctx.call('/api/pick-folder',{});
@@ -96,8 +249,15 @@ test('仅填写一个账户 Key，空值保留、主动清除，接口与分类�
   const nano=snapshot.providers.find(p=>p.id==='gemini'),gpt=snapshot.providers.find(p=>p.id==='gpt');
   assert.equal(nano.submitPath,'/openapi/v2/rhart-image-n-g31-flash/image-to-image');
   assert.equal(gpt.submitPath,'/openapi/v2/rhart-image-g-2/image-to-image');
-  assert.deepEqual(nano.params,{resolution:'1k'});assert.deepEqual(gpt.params,{resolution:'1k'});
-  assert.equal(snapshot.bindings['局部重绘-Gemini'],'gemini');assert.equal(snapshot.bindings['局部重绘-gpt'],'gpt');
+  assert.deepEqual(nano.params,{resolution:'2k'});assert.deepEqual(gpt.params,{resolution:'2k'});
+  const nano21=snapshot.providers.find(p=>p.id==='gemini21'),gpt25=snapshot.providers.find(p=>p.id==='gpt25');
+  assert.equal(nano21.submitPath,'/openapi/v2/rhart-image-n-nb21-official/image-to-image');
+  assert.equal(gpt25.submitPath,'/openapi/v2/rhart-image-g-2.5/sunburst/image-to-image');
+  assert.deepEqual(nano21.params,{resolution:'2k',thinkingLevel:'medium'});
+  assert.equal(nano21.allowedAspectRatios.length,21);assert.ok(nano21.allowedAspectRatios.includes('16:1'));assert.ok(nano21.allowedAspectRatios.includes('4:5'));
+  assert.deepEqual(gpt25.allowedAspectRatios,nano21.allowedAspectRatios);
+  assert.equal(snapshot.providers.length,4);
+  assert.equal(snapshot.bindings['局部重绘-Gemini'],'gemini21');assert.equal(snapshot.bindings['局部重绘-gpt'],'gpt25');
   assert.equal(await secret(ctx.app.state().keyCipher,true,path.join(ctx.dir,'data')),'new-shared-key');
   for(const provider of ctx.app.state().providers)assert.equal(Object.hasOwn(provider,'keyCipher'),false);
   assert.doesNotMatch(JSON.stringify(snapshot),/new-shared-key|keyCipher|credentialCipher/);
@@ -117,7 +277,7 @@ test('手选模型覆盖分类，状态预览与实际调用一致且不改原�
   const originals=[a,b].map(folder=>fs.readFileSync(path.join(folder,'作图需求.json'),'utf8'));
   await ctx.call('/api/import',{paths:[a,b]});
   const tasks=ctx.app.snapshot().tasks,first=tasks.find(task=>task.folder===a),second=tasks.find(task=>task.folder===b);
-  assert.equal(first.providerId,'gemini');assert.equal(second.providerId,'gpt');
+  assert.equal(first.providerId,'gemini21');assert.equal(second.providerId,'gpt25');
   const preview=await ctx.call('/api/state?modelChoice=gpt');
   assert.equal(preview.status,200);assert.ok(preview.data.tasks.every(task=>task.providerId==='gpt'));
   const inverse=await ctx.call('/api/state?modelChoice=gemini');
@@ -137,7 +297,7 @@ test('切换到不支持需求比例的模型，在上传前拒绝并提供预�
   const ctx=await setup(t),folder=path.join(ctx.dir,'超宽比例需求');writeFixture(folder,{ratio:'8:1'});
   await ctx.call('/api/import',{paths:[folder]});const id=ctx.app.snapshot().tasks[0].id;
   const auto=await ctx.call('/api/state?modelChoice=auto');
-  assert.equal(auto.data.tasks[0].providerId,'gemini');assert.deepEqual(auto.data.tasks[0].configErrors,[]);
+  assert.equal(auto.data.tasks[0].providerId,'gemini21');assert.deepEqual(auto.data.tasks[0].configErrors,[]);
   const preview=await ctx.call('/api/state?modelChoice=gpt');
   assert.equal(preview.data.tasks[0].providerId,'gpt');assert.ok(preview.data.tasks[0].configErrors.some(error=>/比例/.test(error)));
   const rejected=await ctx.call('/api/start',{ids:[id],modelChoice:'gpt'});
@@ -145,8 +305,33 @@ test('切换到不支持需求比例的模型，在上传前拒绝并提供预�
   assert.equal(ctx.app.snapshot().jobs.length,0);assert.equal(ctx.requests.length,0);
   assert.equal((await ctx.call('/api/start',{ids:[id],modelChoice:'auto'})).data.added,1);
   await until(()=>ctx.app.snapshot().jobs[0]?.status==='completed');
-  assert.equal(ctx.submits[0].url,'/openapi/v2/rhart-image-n-g31-flash/image-to-image');
+  assert.equal(ctx.submits[0].url,'/openapi/v2/rhart-image-n-nb21-official/image-to-image');
   assert.equal(ctx.submits[0].body.aspectRatio,'8:1');
+});
+
+test('任务级模型覆盖分类绑定与全局选择，执行中禁止修改',async t=>{
+  const ctx=await setup(t),folder=path.join(ctx.dir,'模型覆盖');
+  writeFixture(folder);
+  await ctx.call('/api/import',{paths:[folder]});
+  const id=ctx.app.snapshot().tasks[0].id;
+  assert.equal(ctx.app.snapshot().tasks[0].providerId,'gemini21');
+  assert.equal((await ctx.call('/api/task-model',{id,model:'错误的模型'})).status,400);
+  assert.equal((await ctx.call('/api/task-model',{id:'missing',model:'gpt'})).status,400);
+  assert.equal((await ctx.call('/api/task-model',{id,model:'gpt'})).status,200);
+  assert.equal(ctx.app.snapshot().tasks[0].providerId,'gpt');
+  assert.equal((await ctx.call('/api/task-model',{id,model:'gpt25'})).status,200);
+  assert.equal(ctx.app.snapshot().tasks[0].providerId,'gpt25');
+  assert.equal((await ctx.call('/api/task-model',{id,model:'gemini21'})).status,200);
+  assert.equal(ctx.app.snapshot().tasks[0].providerId,'gemini21');
+  assert.equal((await ctx.call('/api/task-model',{id,model:'gpt'})).status,200);
+  assert.equal((await ctx.call('/api/state?modelChoice=gemini')).data.tasks[0].providerId,'gpt');
+  ctx.setPendingQuery(true);
+  assert.equal((await ctx.call('/api/start',{ids:[id]})).data.added,1);
+  await until(()=>ctx.submits.length===1&&ctx.app.snapshot().jobs[0].status==='polling');
+  assert.ok(ctx.submits[0].url.includes('image-g-2'));
+  assert.equal((await ctx.call('/api/task-model',{id,model:'gemini'})).status,400);
+  ctx.setPendingQuery(false);
+  await until(()=>ctx.app.snapshot().jobs[0].status==='completed');
 });
 
 test('已入队任务保留当时模型与 Key，之后切换和更新 Key 只影响新任务',async t=>{
@@ -178,4 +363,36 @@ test('已入队任务保留当时模型与 Key，之后切换和更新 Key 只�
   const queryRequests=ctx.requests.filter(row=>row.url==='/openapi/v2/query');
   assert.equal(queryRequests.find(row=>JSON.parse(row.raw).taskId===String(ctx.submits.indexOf(originalSubmit)+1)).key,'Bearer shared-test-key');
   assert.equal(queryRequests.find(row=>JSON.parse(row.raw).taskId===String(ctx.submits.indexOf(laterSubmit)+1)).key,'Bearer updated-shared-key');
+});
+
+test('任务级输出比例覆盖需求，自适应与跟随可恢复，执行中禁改且重导入保留',async t=>{
+  const ctx=await setup(t),folder=path.join(ctx.dir,'比例');writeFixture(folder,{ratio:'16:9'});
+  await ctx.call('/api/import',{paths:[folder]});const id=ctx.app.snapshot().tasks[0].id;
+  assert.equal(ctx.app.snapshot().tasks[0].plan.ratio,'16:9');
+  assert.equal((await ctx.call('/api/task-ratio',{id,ratio:'21:9'})).status,200);
+  let task=ctx.app.snapshot().tasks[0];
+  assert.equal(task.ratioChoice,'21:9');assert.equal(task.plan.ratio,'21:9');assert.match(task.plan.prompt,/输出图片比例：21:9/);
+  await ctx.call('/api/task-ratio',{id,ratio:'adaptive'});
+  task=ctx.app.snapshot().tasks[0];assert.equal(task.plan.ratio,null);assert.doesNotMatch(task.plan.prompt,/输出图片比例/);
+  assert.equal((await ctx.call('/api/task-ratio',{id,ratio:'abc'})).status,400);
+  assert.equal((await ctx.call('/api/task-ratio',{id:'missing',ratio:'1:1'})).status,400);
+  await ctx.call('/api/task-ratio',{id,ratio:'auto'});
+  assert.equal(ctx.app.snapshot().tasks[0].plan.ratio,'16:9');
+  await ctx.call('/api/task-ratio',{id,ratio:'2:1'});
+  await ctx.call('/api/start',{ids:[id]});
+  await until(()=>ctx.app.snapshot().jobs[0]?.status==='completed');
+  assert.equal(ctx.submits[0].body.aspectRatio,'2:1');
+  await ctx.call('/api/import',{paths:[folder]});
+  assert.equal(ctx.app.state().tasks[id].ratioChoice,'2:1');
+  await ctx.call('/api/task-ratio',{id,ratio:'16:1'});
+  await ctx.call('/api/task-model',{id,model:'gpt'});
+  task=ctx.app.snapshot().tasks[0];
+  assert.ok(task.configErrors.some(e=>/比例/.test(e)));
+  await ctx.call('/api/task-model',{id,model:'gemini21'});
+  ctx.setPendingQuery(true);
+  await ctx.call('/api/start',{ids:[id],force:true});
+  await until(()=>ctx.app.snapshot().jobs[0]?.status==='polling');
+  assert.equal((await ctx.call('/api/task-ratio',{id,ratio:'1:1'})).status,400);
+  ctx.setPendingQuery(false);
+  await until(()=>ctx.app.snapshot().jobs[0].status==='completed');
 });
