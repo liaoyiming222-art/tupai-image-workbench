@@ -171,7 +171,7 @@ test('提示词草稿预览不保存、双编辑原子保存、重生成实际�
  assert.equal(fs.readFileSync(path.join(folder,'作图需求.json'),'utf8'),original);
  const thumb=await fetch(ctx.url+'/api/result-thumbnail?job='+result.id);assert.equal(thumb.status,200);assert.match(thumb.headers.get('content-type'),/image\/(jpeg|svg\+xml)/);assert.ok((await thumb.arrayBuffer()).byteLength<20000);
  ctx.app.state().jobs.push({...ctx.app.state().jobs.at(-1),id:'new-failed',status:'failed',resultPath:''});assert.equal(ctx.app.snapshot().tasks[0].resultJob.id,result.id);
- const root=await createApp({dataDir:path.join(ctx.dir,'data'),keyResolver:()=> 'shared-test-key'});try{assert.equal(root.snapshot().tasks[0].plan.effectivePrompt,next);}finally{await root.close();}
+ const root=await createApp({dataDir:path.join(ctx.dir,'data'),keyResolver:()=> 'shared-test-key'});try{assert.equal(Object.values(root.state().tasks)[0].override,next);}finally{await root.close();}
 });
 
 test('结果缩略图拒绝需求文件夹外的路径与不存在结果，不泄露原始文件',async t=>{
@@ -256,7 +256,7 @@ test('仅填写一个账户 Key，空值保留、主动清除，接口与分类�
   assert.deepEqual(nano21.params,{resolution:'2k',thinkingLevel:'medium'});
   assert.equal(nano21.allowedAspectRatios.length,21);assert.ok(nano21.allowedAspectRatios.includes('16:1'));assert.ok(nano21.allowedAspectRatios.includes('4:5'));
   assert.deepEqual(gpt25.allowedAspectRatios,nano21.allowedAspectRatios);
-  assert.equal(snapshot.providers.length,4);
+  assert.equal(snapshot.providers.length,5);
   assert.equal(snapshot.bindings['局部重绘-Gemini'],'gemini21');assert.equal(snapshot.bindings['局部重绘-gpt'],'gpt25');
   assert.equal(await secret(ctx.app.state().keyCipher,true,path.join(ctx.dir,'data')),'new-shared-key');
   for(const provider of ctx.app.state().providers)assert.equal(Object.hasOwn(provider,'keyCipher'),false);
@@ -307,6 +307,47 @@ test('切换到不支持需求比例的模型，在上传前拒绝并提供预�
   await until(()=>ctx.app.snapshot().jobs[0]?.status==='completed');
   assert.equal(ctx.submits[0].url,'/openapi/v2/rhart-image-n-nb21-official/image-to-image');
   assert.equal(ctx.submits[0].body.aspectRatio,'8:1');
+});
+
+test('自动模式沿用上次批量执行的 Seedream，允许手动改选',async t=>{
+  const ctx=await setup(t),folder=path.join(ctx.dir,'模型记忆');
+  writeFixture(folder);
+  await ctx.call('/api/import',{paths:[folder]});
+  const {id}=ctx.app.snapshot().tasks[0];
+  assert.equal((await ctx.call('/api/start',{ids:[id],modelChoice:'seedream'})).data.added,1);
+  await until(()=>ctx.app.snapshot().jobs[0]?.status==='completed');
+  assert.equal((await ctx.call('/api/state?modelChoice=auto')).data.tasks[0].providerId,'seedream');
+  assert.equal((await ctx.call('/api/resolution',{ids:[id],resolution:'1.5K'})).data.updated,1);
+  assert.equal((await ctx.call('/api/start',{ids:[id],force:true})).data.added,1);
+  await until(()=>ctx.app.snapshot().jobs[0]?.status==='completed');
+  assert.equal(ctx.app.snapshot().jobs[0].providerId,'seedream');
+  await ctx.call('/api/task-model',{id,model:'gpt25'});
+  assert.equal(ctx.app.snapshot().tasks[0].providerId,'gpt25');
+});
+
+test('Seedream V5.5 按比例换算 width/height 且不发 aspectRatio/resolution，无比例时用 resolution',async t=>{
+  const ctx=await setup(t),withRatio=path.join(ctx.dir,'SD比例'),noRatio=path.join(ctx.dir,'SD自适应');
+  writeFixture(withRatio,{ratio:'4:5'});writeFixture(noRatio);
+  await ctx.call('/api/import',{paths:[withRatio,noRatio]});
+  const tasks=ctx.app.snapshot().tasks,ratioTask=tasks.find(x=>x.folder===withRatio),autoTask=tasks.find(x=>x.folder===noRatio);
+  assert.ok(ctx.app.snapshot().providers.some(p=>p.id==='seedream'));
+  assert.equal((await ctx.call('/api/task-model',{id:ratioTask.id,model:'seedream'})).status,200);
+  assert.equal((await ctx.call('/api/task-model',{id:autoTask.id,model:'seedream'})).status,200);
+  assert.equal(ctx.app.snapshot().tasks.find(x=>x.id===ratioTask.id).resolution,'2K');
+  assert.equal((await ctx.call('/api/resolution',{ids:[ratioTask.id],resolution:'1.5K'})).data.updated,1);
+  assert.equal((await ctx.call('/api/resolution',{ids:[ratioTask.id],resolution:'8k'})).status,400);
+  assert.equal((await ctx.call('/api/start',{ids:[ratioTask.id,autoTask.id]})).data.added,2);
+  await until(()=>ctx.app.snapshot().jobs.length===2&&ctx.app.snapshot().jobs.every(j=>j.status==='completed'));
+  const seedreams=ctx.submits.filter(r=>r.url==='/openapi/v2/seedream-v5.5/image-to-image');assert.equal(seedreams.length,2);
+  const sized=seedreams.find(r=>'width'in r.body),plain=seedreams.find(r=>!('width'in r.body));
+  assert.ok(sized,'带比例任务应发 width/height');assert.ok(plain,'无比例任务应发 resolution');
+  for(const field of ['aspectRatio','aspect_ratio','ratio'])assert.equal(field in sized.body,false);
+  assert.equal('resolution'in sized.body,false,'用宽高时不再发 resolution');
+  const ar=sized.body.width/sized.body.height;assert.ok(Math.abs(ar-4/5)<0.02,`宽高原比例接近 4:5，实际 ${ar}`);
+  assert.ok(sized.body.width*sized.body.height>=921600&&sized.body.width*sized.body.height<=8294400,'像素乘积在文档区间内');
+  assert.equal('width'in plain.body,false);assert.equal('aspectRatio'in plain.body,false);
+  for(const row of seedreams){assert.equal(row.body.watermark,'false');assert.equal(row.body.outputFormat,'png');assert.equal(row.body.background,'auto');assert.equal(row.body.optimizePromptMode,'standard');assert.ok(Array.isArray(row.body.imageUrls)&&row.body.imageUrls.length>=1);}
+  assert.equal(plain.body.resolution,'2K');assert.equal(sized.body.width%1,0);
 });
 
 test('任务级模型覆盖分类绑定与全局选择，执行中禁止修改',async t=>{

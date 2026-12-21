@@ -5,9 +5,11 @@ const labels = {ready:'待执行',invalid:'待修正',unconfigured:'待配置',q
 const live = ['queued','optimizing','uploading','submitting','polling','saving'];
 const statusGroups={ready:['ready'],live,completed:['completed'],attention:['invalid','unconfigured','failed','uncertain','missing']};
 const categories = ['局部重绘-Gemini','局部重绘-gpt'];
-let state, page='tasks', detail, busy=false, toastTimer, modelChoice='auto', showThumbs=true, lastRows='';
-let preview=null, previewSequence=[], previewIndex=-1, previewJobId=null;
+let state, page='tasks', detail, busy=false, toastTimer, modelChoice='auto', showThumbs=true, lastRows='', reviewBusy=false;
+let preview=null, previewSequence=[], previewIndex=-1, previewJobId=null, previewTaskId=null;
 const collapsedFolders=new Set();
+let selectionView=null;
+const visibleCollapsedFolders=()=>selectionView?.collapsed??collapsedFolders;
 function groupTasks(list){
   const groups=new Map();
   for(const t of list){
@@ -79,25 +81,31 @@ async function previewDraft(id){
 }
 async function savePromptDraft(id){
   const d=promptDrafts.get(id);if(!d)return;
-  const controls=detail?.id===id?[$('#override-prompt'),$('#model-prompt'),$('#manual-model-prompt')].filter(Boolean):[];
+  const controls=detail?.id===id?[$('#model-prompt'),$('#restore-auto-prompt')].filter(Boolean):[];
   const before=controls.map(el=>el.disabled);controls.forEach(el=>el.disabled=true);
   try{await previewDraft(id);await api('/api/override',{id,modelChoice,prompt:d.prompt,modelPrompt:d.manual?d.modelPrompt:null});d.dirty=false;draftState('已保存，下一次生成将使用此提示词。');}
   finally{controls.forEach((el,i)=>{if(el.isConnected)el.disabled=before[i];});}
 }
 function editPromptDraft(event){
-  if(!detail||detail.jobMode||!['override-prompt','model-prompt','manual-model-prompt'].includes(event.target.id))return;
+  if(!detail||detail.jobMode||event.target.id!=='model-prompt')return;
   const task=state.tasks.find(t=>t.id===detail.id);if(!task||live.includes(task.status))return;
-  const d=promptDraft(task);d.dirty=true;d.version++;
-  if(event.target.id==='override-prompt'){d.prompt=event.target.value;d.manual=false;$('#manual-model-prompt').checked=false;$('#model-prompt').readOnly=true;}
-  else if(event.target.id==='model-prompt'){d.manual=true;d.modelPrompt=event.target.value;}
-  else{d.manual=event.target.checked;$('#model-prompt').readOnly=!d.manual;}
+  const d=promptDraft(task);d.dirty=true;d.version++;d.manual=true;d.modelPrompt=event.target.value;
+  const restore=$('#restore-auto-prompt');if(restore)restore.hidden=false;
   clearTimeout(promptPreviewTimer);draftState('尚未保存，正在更新预览…');promptPreviewTimer=setTimeout(()=>previewDraft(task.id).catch(()=>{}),250);
 }
+function restoreAutoPrompt(){
+  if(!detail||detail.jobMode)return;
+  const task=state.tasks.find(t=>t.id===detail.id);if(!task||live.includes(task.status))return;
+  const d=promptDraft(task);d.manual=false;d.modelPrompt='';d.dirty=true;d.version++;
+  const restore=$('#restore-auto-prompt');if(restore)restore.hidden=true;
+  draftState('正在恢复自动生成…');
+  savePromptDraft(task.id).catch(error=>toast(error.message));
+}
 document.addEventListener('input',editPromptDraft);
-document.addEventListener('change',event=>{if(event.target.id==='manual-model-prompt')editPromptDraft(event);});
+document.addEventListener('click',event=>{if(event.target.id==='restore-auto-prompt'){event.preventDefault();restoreAutoPrompt();}});
 let pendingFolders=[],pickerBusy=false;
 
-const reviewOptions=[['unreviewed','未评估'],['usable','可用'],['unusable','不可用']];
+const reviewOptions=[['unreviewed','未评估'],['usable','可用'],['unusable','不可用'],['verify','待核实']];
 function reviewControl(job){
   if(!job?.resultCurrent)return job?.resultPath?'<span class="muted">已被替换</span>':'';
   if(job.resultMissing)return '<span class="muted">结果缺失</span>';
@@ -106,6 +114,16 @@ function reviewControl(job){
 function availabilityControl(job){
   return job?.resultCurrent&&!job.resultMissing
     ?reviewControl(job):'<span class="muted">—</span>';
+}
+// 预览弹窗用分段按钮代替整条下拉：一次点击即可评价，状态一眼可见
+function previewReviewControl(job){
+  if(!job?.resultCurrent)return job?.resultPath?'<span class="muted">已被替换</span>':'';
+  if(job.resultMissing)return '<span class="muted">结果缺失</span>';
+  const current=job.resultReview||'unreviewed';
+  const options=[['usable','可用'],['unusable','不可用'],['verify','待核实'],['unreviewed','未评估']];
+  return '<div class="segmented" role="group" aria-label="出图评价">'+
+    options.map(([key,label])=>`<button type="button" class="segment${current===key?' active':''}" data-review-status="${key}" data-review-job="${esc(job.id)}" aria-pressed="${current===key}">${label}</button>`).join('')+
+    '</div>';
 }
 const queueControlsAvailable=()=>isDemo||state?.apiRevision>=12;
 const statusBadge = (status,priority=false) => {
@@ -128,9 +146,9 @@ const confirmAction=async message=>!!await askDialog(message);
 async function api(route,body){return request(route,body,state?.token||'');}
 async function refresh(){
   const choice=modelChoice,next=await api('/api/state?modelChoice='+encodeURIComponent(choice));if(choice!==modelChoice)return;
-  if(!isDemo&&![11,12,13,14,15,16].includes(next.apiRevision))throw new Error('页面与后台服务版本不一致。请等待任务结束，再双击桌面上的图派并刷新页面。');
+  if(!isDemo&&![11,12,13,14,15,16,17,18,19,20].includes(next.apiRevision))throw new Error('页面与后台服务版本不一致。请等待任务结束，再双击桌面上的图派并刷新页面。');
   const batchChanged=state&&state.currentBatchId!==next.currentBatchId;
-  if(batchChanged)selected.clear();
+  if(batchChanged){selected.clear();selectionView=null;}
   state=next;$('#connection').textContent=isDemo?'在线演示 · 模拟数据':'本地服务已连接';$('#nav-count').textContent=batchTasks().length;
   $('#account-status').textContent=state.hasKey?(isDemo?'虚拟 Key 已配置':'API Key 已保存'):(isDemo?'演示配置待保存':'API Key 待配置');$('#account-status').classList.toggle('configured',state.hasKey);
   if(page==='tasks'){
@@ -148,7 +166,7 @@ async function refresh(){
   }
 }
 function go(next){page=next;document.querySelectorAll('.nav').forEach(b=>b.classList.toggle('active',b.dataset.page===page));$('#page-label').textContent={tasks:'批量任务',settings:'API 设置',history:'运行记录',dashboard:'数据看板'}[page];if(page==='tasks')renderTasks();else if(page==='settings')renderSettings();else if(page==='dashboard')renderDashboard().catch(error=>toast(error.message));else renderHistory();window.scrollTo({top:0,left:0});}
-const resolutionOptions=value=>['1k','2k','4k'].map(r=>`<option value="${r}" ${r===value?'selected':''}>${r.toUpperCase()}</option>`).join('');
+const resolutionOptions=(value,provider)=>{const list=(provider&&Array.isArray(provider.resolutionValues)&&provider.resolutionValues.length)?provider.resolutionValues:['1k','2k','4k'];return list.map(r=>`<option value="${r}" ${r===value?'selected':''}>${r.toUpperCase()}</option>`).join('');};
 const modelOptions=value=>state.providers.map(p=>`<option value="${p.id}" ${p.id===value?'selected':''}>${esc(p.name)}</option>`).join('');
 const ratioOptions=(t,provider,value)=>{
   const ratios=provider?.allowedAspectRatios||[],json=t.data.输出比例;
@@ -158,32 +176,67 @@ const ratioOptions=(t,provider,value)=>{
   return list.map(([v,l])=>`<option value="${v}" ${v===current?'selected':''}>${esc(l)}</option>`).join('');
 };
 function renderTasks(){
+  selectionView=null;
   lastRows='';
   $('#main').innerHTML=
     `<section class="panel import-panel" id="folder-dropzone" tabindex="0" role="region" aria-label="文件夹导入区，支持 Ctrl+V 粘贴文件夹"><div class="import-body"><div class="import-row"><div class="import-heading"><strong class="panel-title">导入需求</strong><span id="folder-count" class="count-pill" aria-live="polite" hidden></span></div><div class="import-controls"><div class="button-group">${button('粘贴文件夹','paste-folders')}${button('选择文件夹','pick')}${button('取消目录选择','cancel-picker')}</div></div><div class="import-actions"><label class="scan-option"><input type="checkbox" id="recursive" checked>扫描子文件夹</label>${button('扫描并导入','import','','primary')}</div></div><div id="pending-folders" hidden><div class="pending-heading"><span class="muted">待导入文件夹</span>${button('清空','clear-folders')}</div><div id="folder-list"></div></div><div id="report" aria-live="polite"></div></div></section>
-    <section class="panel task-panel"><div class="task-topline"><div class="task-panel-heading"><div class="list-heading"><strong class="panel-title">任务列表</strong></div></div><div class="toolbar task-filters"><div class="filters"><input id="search" placeholder="搜索任务/需求" aria-label="搜索任务"><select id="category-filter" class="category-filter" aria-label="处理分类"><option value="">全部分类</option>${categories.map(c=>`<option value="${c}">${c==='局部重绘-gpt'?'GPT 类':'Gemini 类'}</option>`).join('')}</select><select id="status-filter" aria-label="执行状态"><option value="">全部状态</option>${[['ready','待执行'],['live','执行中'],['completed','已完成'],['attention','需处理']].map(([v,l])=>`<option value="${v}">${l}</option>`).join('')}</select></div><div class="list-utilities"><label class="scan-option"><input id="show-thumbnails" type="checkbox" ${showThumbs?'checked':''}>主图缩略图</label>${button('移除','remove-batch','','danger')}</div></div></div><div class="toolbar execution-toolbar"><div class="execution-settings"><label class="model-control">模型 <select id="model-choice">${[['auto','按分类自动'],...state.providers.map(p=>[p.id,p.name])].map(([id,name])=>`<option value="${id}" ${modelChoice===id?'selected':''}>${esc(name)}</option>`).join('')}</select></label><div class="resolution-group"><label class="resolution-control">清晰度 <select id="global-resolution" aria-label="全部任务清晰度" title="修改全部未排队任务，并用于后续新导入任务">${resolutionOptions(state.defaultResolution||'2k')}</select></label>${button('应用全部','resolution-all')}</div><span id="model-account"></span></div><div class="button-group execution-actions">${button('移除选中','remove')}${button('执行','run-selected','','primary')}</div></div>
+    <section class="panel task-panel"><div class="task-topline"><div class="task-panel-heading"><div class="list-heading"><strong class="panel-title">任务列表</strong></div></div><div class="toolbar task-filters"><div class="filters"><input id="search" placeholder="搜索任务/需求" aria-label="搜索任务"><select id="category-filter" class="category-filter" aria-label="处理分类"><option value="">全部分类</option>${categories.map(c=>`<option value="${c}">${c==='局部重绘-gpt'?'GPT 类':'Gemini 类'}</option>`).join('')}</select><select id="status-filter" aria-label="执行状态"><option value="">全部状态</option>${[['ready','待执行'],['live','执行中'],['completed','已完成'],['attention','需处理']].map(([v,l])=>`<option value="${v}">${l}</option>`).join('')}</select><select id="review-filter" aria-label="出图可用性"><option value="">全部可用性</option>${[['usable','可用'],['unusable','不可用'],['verify','待核实'],['unreviewed','未评估']].map(([v,l])=>`<option value="${v}">${l}</option>`).join('')}</select><button type="button" class="button small" id="view-selected" aria-controls="task-rows" disabled>查看选中</button></div><div class="list-utilities"><label class="scan-option"><input id="show-thumbnails" type="checkbox" ${showThumbs?'checked':''}>主图缩略图</label>${button('移除','remove-batch','','danger')}</div></div></div><div class="toolbar execution-toolbar"><div class="execution-settings"><label class="model-control">模型 <select id="model-choice">${[['auto','按分类自动'],...state.providers.map(p=>[p.id,p.name])].map(([id,name])=>`<option value="${id}" ${modelChoice===id?'selected':''}>${esc(name)}</option>`).join('')}</select></label><div class="resolution-group"><label class="resolution-control">清晰度 <select id="global-resolution" aria-label="全部任务清晰度" title="修改全部未排队任务，并用于后续新导入任务">${resolutionOptions(state.defaultResolution||'2k')}</select></label>${button('应用全部','resolution-all')}</div><span id="model-account"></span></div><div class="button-group execution-actions">${button('移除选中','remove')}${button('执行','run-selected','','primary')}</div></div>
     <div id="queue-banner"></div><div class="table-wrap" id="task-list-scroll"><table><thead><tr><th><input id="select-all" type="checkbox" aria-label="选择当前筛选的全部任务"></th><th>任务</th><th>输入素材</th><th>生成结果</th><th>模型</th><th>输出比例</th><th>清晰度</th><th>状态</th><th>可用性</th><th>操作</th></tr></thead><tbody id="task-rows"></tbody></table></div><div id="empty-state"></div><div class="table-footer"><span id="table-summary"></span><span id="queue-controls"></span></div></section>`;
+  $('#view-selected').onclick=()=>{
+    const table=$('#task-list-scroll');
+    if(selectionView){leaveSelectionView();return;}
+    if(!selected.size)return;
+    selectionView={top:table.scrollTop,left:table.scrollLeft,collapsed:new Set()};
+    updateTasks();
+    table.scrollTo({top:0,left:0,behavior:'instant'});
+  };
   renderFolderList();updateTasks();
 }
-function filteredTasks(list=batchTasks()){const q=$('#search')?.value.toLowerCase()||'',cat=$('#category-filter')?.value||'',s=$('#status-filter')?.value||'';return list.filter(t=>(!cat||t.data.处理分类===cat)&&(!s||statusGroups[s]?.includes(t.status))&&(!q||`${t.folder} ${t.data.任务编号} ${t.data.具体要求}`.toLowerCase().includes(q)));}
+function leaveSelectionView(){
+  const position=selectionView;
+  selectionView=null;
+  updateTasks();
+  $('#task-list-scroll').scrollTo({top:position.top,left:position.left,behavior:'instant'});
+}
+function filteredTasks(list=batchTasks()){
+  if(selectionView)return list.filter(t=>selected.has(t.id));
+  const q=$('#search')?.value.toLowerCase()||'',cat=$('#category-filter')?.value||'',s=$('#status-filter')?.value||'',review=$('#review-filter')?.value||'';
+  const reviewMatch=t=>{
+    if(!review)return true;
+    if(!t.resultJob)return false;                       // 没有当前结果，无法评价
+    const value=t.resultJob.resultReview||'';
+    if(review==='unreviewed')return !value||value==='unreviewed';
+    return value===review;
+  };
+  return list.filter(t=>(!cat||t.data.处理分类===cat)&&(!s||statusGroups[s]?.includes(t.status))&&reviewMatch(t)&&(!q||`${t.folder} ${t.data.任务编号} ${t.data.具体要求}`.toLowerCase().includes(q)));
+}
 function updateTasks(){
   if(!$('#task-rows'))return;
   const batch=batchTasks(),tasks=filteredTasks(batch),done=batch.filter(t=>t.status==='completed').length,problems=batch.filter(t=>statusGroups.attention.includes(t.status)).length;
   const currentIds=new Set(batch.map(t=>t.id));for(const id of selected)if(!currentIds.has(id))selected.delete(id);
+  if(selectionView&&!selected.size)return leaveSelectionView();
+  const toggle=$('#view-selected');
+  toggle.disabled=!selected.size;
+  toggle.textContent=selectionView?'返回列表':'查看选中';
+  $('.task-panel .panel-title').textContent=selectionView?'已选任务':'任务列表';
+  for(const field of document.querySelectorAll('.task-filters .filters input, .task-filters .filters select'))field.disabled=!!selectionView;
+  $('.execution-settings').hidden=!!selectionView;
   if(document.activeElement?.id!=='global-resolution')$('#global-resolution').value=state.defaultResolution||'2k';
   $('#model-account').innerHTML=state.hasKey?'':'<button class="text-button" data-page="settings">请先配置 API Key ↗</button>';
   $('[data-action="remove"]').hidden=!selected.size;
   $('[data-action="run-selected"]').disabled=!selected.size||!state.hasKey;
+  $('[data-action="remove-batch"]').hidden=!!selectionView;
   $('[data-action="remove-batch"]').disabled=!batch.length;
   const groups=groupTasks(tasks);
   const rows=groups.map(g=>{
-    const collapsed=collapsedFolders.has(g.folder);
+    const collapsed=visibleCollapsedFolders().has(g.folder);
     const allSelected=g.tasks.length>0&&g.tasks.every(t=>selected.has(t.id));
     const head=`<tr class="group-row"><td colspan="10"><div class="group-cell"><button class="group-toggle" data-action="toggle-group" data-folder="${esc(g.folder)}" aria-expanded="${!collapsed}" aria-label="${collapsed?'展开':'折叠'}需求 ${esc(g.folderName)}"><span class="group-arrow${collapsed?' collapsed':''}" aria-hidden="true">▾</span></button><input type="checkbox" data-select-group="${esc(g.folder)}" ${allSelected?'checked':''} aria-label="选中需求 ${esc(g.folderName)} 的全部任务"><span class="group-folder" title="${esc(g.folder)}">${esc(g.folderName)}</span></div></td></tr>`;
     if(collapsed)return head;
     return head+g.tasks.map(t=>{
       const result=t.resultJob,refs=Array.isArray(t.data.参考图编号)?t.data.参考图编号:[],issue=[...t.errors,...t.configErrors,t.latestJob?.error].filter(Boolean).join('；');
-      return `<tr data-task-id="${esc(t.id)}"><td><input type="checkbox" data-select="${t.id}" ${selected.has(t.id)?'checked':''} aria-label="选择 ${esc(t.data.任务编号)}"></td><td><div class="task-cell">${showThumbs&&t.plan?`<a class="thumb-link" href="${esc(viewerUrl(t))}" target="_blank" rel="noopener" aria-label="查看 ${esc(t.data.要处理的图片)}"><img class="task-thumbnail" loading="lazy" decoding="async" width="36" height="36" alt="${esc(t.data.要处理的图片)}" src="${esc(thumbnailUrl(t))}"></a>`:''}<div class="task-number">${esc(t.data.任务编号||'无编号')}</div></div></td><td><div>${esc(t.data.要处理的图片||'未指定')}</div><div class="task-desc">${refs.length?`参考：${refs.map(esc).join('、')}`:'无参考图'}</div></td><td class="result-cell">${result?.resultPath?`<a class="thumb-link result-thumb-link" href="${esc(viewerUrl(result,true))}" aria-label="查看 ${esc(t.data.任务编号)} 完成图片"><img class="result-thumbnail" loading="lazy" decoding="async" width="64" height="64" alt="${esc(t.data.任务编号)} 生成结果" src="${esc(resultThumbnailUrl(result))}"></a>`:'<span class="muted">—</span>'}</td><td><select class="task-model" data-model="${t.id}" aria-label="${esc(t.data.任务编号)} 模型" ${live.includes(t.status)?'disabled':''}>${modelOptions(live.includes(t.status)?t.latestJob?.providerId:t.providerId)}</select></td><td><select class="task-ratio" data-ratio="${t.id}" aria-label="${esc(t.data.任务编号)} 输出比例" ${live.includes(t.status)?'disabled':''}>${ratioOptions(t,state.providers.find(p=>p.id===(live.includes(t.status)?t.latestJob?.providerId:t.providerId)),t.ratioChoice)}</select></td><td><select class="task-resolution" data-resolution="${t.id}" aria-label="${esc(t.data.任务编号)} 清晰度" ${live.includes(t.status)?'disabled':''}>${resolutionOptions(live.includes(t.status)?t.latestJob?.resolution||t.latestJob?.provider?.params?.resolution||'1k':t.resolution||'2k')}</select></td><td title="${esc(issue)}">${statusBadge(t.status,t.priority)}</td><td class="availability-cell">${availabilityControl(result)}</td><td>${button('详情','detail',t.id)}</td></tr>`;
+      const rowProvider=state.providers.find(p=>p.id===(live.includes(t.status)?t.latestJob?.providerId:t.providerId));
+      return `<tr data-task-id="${esc(t.id)}"><td><input type="checkbox" data-select="${t.id}" ${selected.has(t.id)?'checked':''} aria-label="选择 ${esc(t.data.任务编号)}"></td><td><div class="task-cell">${showThumbs&&t.plan?`<a class="thumb-link" href="${esc(viewerUrl(t))}" target="_blank" rel="noopener" aria-label="查看 ${esc(t.data.要处理的图片)}"><img class="task-thumbnail" loading="lazy" decoding="async" width="36" height="36" alt="${esc(t.data.要处理的图片)}" src="${esc(thumbnailUrl(t))}"></a>`:''}<div class="task-number">${esc(t.data.任务编号||'无编号')}</div></div></td><td><div>${esc(t.data.要处理的图片||'未指定')}</div><div class="task-desc">${refs.length?`参考：${refs.map(esc).join('、')}`:'无参考图'}</div></td><td class="result-cell">${result?.resultPath?`<a class="thumb-link result-thumb-link" href="${esc(viewerUrl(result,true))}" aria-label="查看 ${esc(t.data.任务编号)} 完成图片"><img class="result-thumbnail" loading="lazy" decoding="async" width="64" height="64" alt="${esc(t.data.任务编号)} 生成结果" src="${esc(resultThumbnailUrl(result))}"></a>`:'<span class="muted">—</span>'}</td><td><select class="task-model" data-model="${t.id}" aria-label="${esc(t.data.任务编号)} 模型" ${live.includes(t.status)?'disabled':''}>${modelOptions(live.includes(t.status)?t.latestJob?.providerId:t.providerId)}</select></td><td><select class="task-ratio" data-ratio="${t.id}" aria-label="${esc(t.data.任务编号)} 输出比例" ${live.includes(t.status)?'disabled':''}>${ratioOptions(t,rowProvider,t.ratioChoice)}</select></td><td><select class="task-resolution" data-resolution="${t.id}" aria-label="${esc(t.data.任务编号)} 清晰度" ${live.includes(t.status)?'disabled':''}>${resolutionOptions(live.includes(t.status)?t.latestJob?.resolution||t.latestJob?.provider?.params?.resolution||'1k':t.resolution||'2k',rowProvider)}</select></td><td title="${esc(issue)}">${statusBadge(t.status,t.priority)}</td><td class="availability-cell">${availabilityControl(result)}</td><td>${button('详情','detail',t.id)}</td></tr>`;
     }).join('');
   }).join('');
   if(rows!==lastRows){
@@ -198,7 +251,7 @@ function updateTasks(){
     box.indeterminate=g.tasks.some(t=>selected.has(t.id))&&!g.tasks.every(t=>selected.has(t.id));
   }
   $('#empty-state').innerHTML=tasks.length?'':`<div class="empty"><h3>${batch.length?'没有符合筛选条件的任务':'从一个需求文件夹开始'}</h3><p>${batch.length?'调整筛选条件，查看其他任务。':'粘贴或选择文件夹，再点击扫描并导入。'}</p>${batch.length?'':button('载入示例','demo')}</div>`;
-  $('#table-summary').textContent=`本批 ${batch.length} 条 · 已完成 ${done} · 需处理 ${problems}${tasks.length!==batch.length?` · 筛选 ${tasks.length} 条`:''} · 已选 ${selected.size} 条`;
+  $('#table-summary').textContent=`本批 ${batch.length} 条 · 已完成 ${done} · 需处理 ${problems}${!selectionView&&tasks.length!==batch.length?` · 筛选 ${tasks.length} 条`:''} · 已选 ${selected.size} 条`;
   const queue=state.queueCount??state.jobs.filter(j=>j.status==='queued').length;
   const elsewhere=state.otherBatchActive||0;
   $('#queue-controls').innerHTML=state.active||queue?`${state.active?`正在执行 ${state.active} 条 · `:''}${queue?`等待 ${queue} 条 · `:''}${button(state.paused?'继续队列':'暂停队列','toggle-queue')}`:'';
@@ -247,7 +300,7 @@ function renderQuality(r){
   const p=r.preparation;
   const rate=row=>row.total?(Math.round(row.usable/row.total*1000)/10)+'%':'—';
   const summary=row=>`<span class="quality-rate">${rate(row)}</span><span class="quality-count">${row.usable} / ${row.total} 张可用</span>`;
-  const breakdown=row=>`${row.unusable} 不可用 · ${row.unreviewed} 未评估 · ${row.missing} 结果缺失`;
+  const breakdown=row=>`${row.unusable} 不可用 · ${row.verify??0} 待核实 · ${row.unreviewed} 未评估 · ${row.missing} 结果缺失`;
   return '<section class="panel report-panel quality-panel"><div class="panel-title">需求出图可用率</div><p class="field-note">可用任务数 ÷ 应出图任务数。按所选期间导入或执行过的需求汇总，每个任务按最新结果统计。</p>'+((r.quality||[]).map(group=>'<details class="quality-category"><summary><strong>'+esc(group.name)+'</strong>'+summary(group)+'</summary><div class="quality-breakdown">'+breakdown(group)+'</div><ul>'+group.folders.map(folder=>'<li title="'+esc(folder.folder)+'">'+esc(folder.name)+'<div class="field-note">'+summary(folder)+'<span class="quality-folder-breakdown">'+breakdown(folder)+'</span></div></li>').join('')+'</ul></details>').join('')||'<p>当前时间范围没有需求。</p>')+
     '<details><summary>需求类别后缀</summary><form id="preparation-form"><label>每行填写一个类别<textarea name="categories" rows="4">'+esc(p.categories.join('\n'))+'</textarea></label><button class="button primary">保存类别</button></form></details></section>';
 }
@@ -262,6 +315,27 @@ document.addEventListener('change',async e=>{
   if(!jobId)return;
   control.disabled=true;
   try{await api('/api/result-review',{jobId,status:control.value});await refresh();toast('已更新出图可用性');}catch(error){toast(error.message);await refresh().catch(()=>{});}finally{control.disabled=false;}
+});
+document.addEventListener('click',async e=>{
+  const segment=e.target.closest('[data-review-status]');
+  if(!segment||segment.classList.contains('active')||reviewBusy)return;
+  const jobId=segment.dataset.reviewJob,status=segment.dataset.reviewStatus;
+  const previous=segment.closest('.segmented')?.querySelector('.segment.active')?.dataset.reviewStatus||'unreviewed';
+  const job=findPreviewJob(jobId);
+  const listSelect=document.querySelector('select[data-result-review="'+CSS.escape(jobId)+'"]');
+  reviewBusy=true;
+  if(job)job.resultReview=status;
+  if(listSelect)listSelect.value=status;
+  preview.querySelector('.preview-review').innerHTML=previewReviewControl(job||{id:jobId,resultCurrent:true,resultReview:status});
+  try{
+    await api('/api/result-review',{jobId,status});
+    toast('已更新出图可用性');
+  }catch(error){
+    if(job)job.resultReview=previous;
+    if(listSelect)listSelect.value=previous;
+    if(previewJobId===jobId)preview.querySelector('.preview-review').innerHTML=previewReviewControl(job||{id:jobId,resultCurrent:true,resultReview:previous});
+    toast(error.message);
+  }finally{reviewBusy=false;}
 });
 async function renderDashboard(){$('#main').innerHTML='<section class="panel report-filters date-filters">'+dateFilters()+'</section><div id="dashboard-content"></div>';await updateDashboard();}
 const duration=minutes=>{
@@ -342,9 +416,9 @@ async function openDetail(id,jobMode=false,opener){
   const executing=task&&live.includes(task.status),last=job||task.latestJob,result=jobMode?(job?.resultPath?job:null):task.resultJob,draft=!jobMode?promptDraft(task):null;
   const plan=job?.plan||(executing?last?.plan:task?.plan),errors=job?[job.error].filter(Boolean):[...task.errors,...task.configErrors,task.latestJob?.error].filter(Boolean);
   $('#detail-title').textContent=`${job?.taskNumber||task.data.任务编号} · ${jobMode?'执行记录':'任务详情'}`;
-  $('#detail-body').innerHTML=`<div class="detail-content"><div class="detail-scroll"><div class="detail-meta"><div class="detail-path">${esc(item.folder)}</div><div class="detail-facts">${jobMode||executing?`执行模型：${esc(job?.providerName||(executing?last?.providerName:task.providerName)||'待配置')}`:`新任务模型：<select class="task-model" data-model="${task.id}" aria-label="本任务模型">${modelOptions(task.providerId)}</select>`} · ${statusBadge(item.status,task?.priority)} · 比例：${jobMode||executing?esc(plan?.ratio??'自适应'):`<select class="task-ratio" data-ratio="${task.id}" aria-label="本任务输出比例">${ratioOptions(task,state.providers.find(p=>p.id===task.providerId),task.ratioChoice)}</select>`} · 清晰度：${jobMode||executing?esc((last?.resolution||last?.provider?.params?.resolution||'1k').toUpperCase()):`<select class="task-resolution" data-resolution="${task.id}" aria-label="本任务清晰度">${resolutionOptions(task.resolution||'2k')}</select>`}</div></div>
+  $('#detail-body').innerHTML=`<div class="detail-content"><div class="detail-scroll"><div class="detail-meta"><div class="detail-path">${esc(item.folder)}</div><div class="detail-facts">${jobMode||executing?`执行模型：${esc(job?.providerName||(executing?last?.providerName:task.providerName)||'待配置')}`:`新任务模型：<select class="task-model" data-model="${task.id}" aria-label="本任务模型">${modelOptions(task.providerId)}</select>`} · ${statusBadge(item.status,task?.priority)} · 比例：${jobMode||executing?esc(plan?.ratio??'自适应'):`<select class="task-ratio" data-ratio="${task.id}" aria-label="本任务输出比例">${ratioOptions(task,state.providers.find(p=>p.id===task.providerId),task.ratioChoice)}</select>`} · 清晰度：${jobMode||executing?esc((last?.resolution||last?.provider?.params?.resolution||'1k').toUpperCase()):`<select class="task-resolution" data-resolution="${task.id}" aria-label="本任务清晰度">${resolutionOptions(task.resolution||'2k',state.providers.find(p=>p.id===task.providerId))}</select>`}</div></div>
   ${errors.length?`<div class="notice error">${esc([...new Set(errors)].join('\n'))}</div>`:''}
-  <div class="prompt-grid detail-section"><div><label class="section-label" for="${jobMode?'effective-prompt':'override-prompt'}">${jobMode?'本次执行要求（文件夹编号）':'本次执行要求（文件夹编号）'}</label>${jobMode?`<div id="effective-prompt" class="prompt-box">${esc(plan?.effectivePrompt||'')}</div>`:`<textarea id="override-prompt" rows="7" aria-label="本次执行要求" ${executing?'disabled':''}>${esc(draft.prompt)}</textarea><div class="field-note">修改要求会自动更新右侧，并恢复自动生成模式；生成前自动保存。</div>`}</div><div><div class="prompt-heading-row"><label class="section-label" for="model-prompt">${jobMode?'实际发送提示词（本次记录）':'发送给模型的提示词'}</label>${!jobMode?`<label class="manual-prompt-toggle"><input id="manual-model-prompt" type="checkbox" ${draft.manual?'checked':''} ${executing?'disabled':''}>手动微调发送提示词</label>`:''}</div>${jobMode?`<div class="prompt-box">${esc(plan?.prompt||'')}</div>`:`<textarea id="model-prompt" rows="7" aria-label="发送给模型的提示词" ${draft.manual?'':'readonly'} ${executing?'disabled':''}>${esc(executing?plan?.prompt:draft.modelPrompt)}</textarea><div class="field-note">右侧使用实际输入编号（参见下方映射）。只修改执行副本。</div>`}</div></div>
+  <div class="detail-section"><div class="prompt-heading-row"><label class="section-label"${jobMode?'':' for="model-prompt"'}>${jobMode?'实际发送提示词（本次记录）':'发送给模型的提示词'}</label>${!jobMode?`<button type="button" id="restore-auto-prompt" class="text-button" ${draft.manual?'':'hidden'}>恢复自动生成</button>`:''}</div>${jobMode?`<div class="prompt-box">${esc(plan?.prompt||'')}</div>`:`<textarea id="model-prompt" rows="10" aria-label="发送给模型的提示词" ${executing?'disabled':''}>${esc(executing?plan?.prompt:draft.modelPrompt)}</textarea><div class="field-note">可直接修改，生成时按此内容发送；编号使用实际输入顺序（见下方映射）。</div>`}</div>
   ${!jobMode?`<p id="prompt-draft-status" role="status" class="field-note ${draft.error?'error':''}">${esc(executing?(task.status==='queued'&&task.canCancelQueued?'本次提示词已固定。取消排队后可以编辑。':'本次执行的提示词已固定。'):draft.error?'提示词有误：'+draft.error:draft.dirty?'尚未保存；生成时会先保存当前修改。':'已保存，下一次生成将使用此提示词。')}</p>`:''}
 
   <details class="advanced"><summary>图片编号映射 · 按实际发送顺序</summary>${mappingTable(plan)}</details>
@@ -394,7 +468,7 @@ async function importPaths(paths){
   toast(`导入完成：${result.added} 条新增任务`);
 }
 document.addEventListener('input',e=>{
-  if(['search','category-filter','status-filter'].includes(e.target.id)){
+  if(['search','category-filter','status-filter','review-filter'].includes(e.target.id)){
     updateTasks();
     $('#task-list-scroll').scrollTop=0;
   }
@@ -439,7 +513,7 @@ document.addEventListener('click',async e=>{
     if(action==='history-prev'){historyPage--;await updateHistory();}
     if(action==='history-next'){historyPage++;await updateHistory();}
     if(action==='time-setting')openSavingsSettings();
-    if(action==='toggle-group'){const folder=control.dataset.folder;if(collapsedFolders.has(folder))collapsedFolders.delete(folder);else collapsedFolders.add(folder);updateTasks();}
+    if(action==='toggle-group'){const folder=control.dataset.folder,folded=visibleCollapsedFolders();if(folded.has(folder))folded.delete(folder);else folded.add(folder);updateTasks();}
     if(action==='pick'){pickerBusy=true;renderFolderList();try{const result=await api('/api/pick-folder',{initial:pendingFolders.at(-1)?.path||''});mergeFolders(result);}finally{pickerBusy=false;renderFolderList();}}
     if(action==='paste-folders')await pasteFolders();
     if(action==='clear-folders'){pendingFolders=[];renderFolderList();}
@@ -487,11 +561,13 @@ $('#detail-dialog').addEventListener('close',e=>{clearTimeout(promptPreviewTimer
 $('#close-detail').addEventListener('click',()=>{$('#detail-dialog').close();detail=null;});
 $('#detail-dialog').addEventListener('click',e=>{if(e.target===$('#detail-dialog')){$('#detail-dialog').close();detail=null;}});
 try{await refresh();go('tasks');}catch(e){$('#main').innerHTML=`<div class="notice error">连接本地服务失败：${esc(e.message)}。请启动工作台后刷新页面。</div>`;}
-setInterval(async()=>{if(busy||!state)return;try{await refresh();}catch(error){$('#connection').textContent=error.message.includes('版本不一致')?error.message:'本地服务暂时断开，请检查启动状态';}},2500);
+// 有任务在跑时 2.5 秒轮询；空闲时 8 秒一次，减少整表快照对本地服务的压力
+const pollDelay=()=>(state?.tasks||[]).some(t=>live.includes(t.status))?2500:8000;
+(async function poll(){try{if(!busy&&state)await refresh();}catch(error){$('#connection').textContent=error.message.includes('版本不一致')?error.message:'本地服务暂时断开，请检查启动状态';}setTimeout(poll,pollDelay());})();
 
 // Explicit image dimensions avoid percentage-height cycles in grid layout.
-preview=document.createElement('dialog');preview.id='local-preview';preview.setAttribute('aria-label','图片预览');preview.innerHTML='<div class="preview-tools"><button data-view="out" aria-label="缩小图片">−</button><button data-view="in" aria-label="放大图片">＋</button><button data-view="actual">原尺寸</button><button data-view="fit">适应窗口</button><span class="preview-zoom" aria-live="polite"></span><button data-view="close" aria-label="关闭图片预览">×</button></div><div class="preview-meta"></div><div class="preview-review"></div><div class="preview-stage"><div class="preview-canvas"><div class="compare-frame"><img class="preview-result" alt="图片预览" draggable="false"><div class="compare-before" hidden><img alt="生成前的任务主图" draggable="false"></div><span class="compare-label before" hidden>生成前 · 主图</span><span class="compare-label after" hidden>生成后 · 结果</span><div class="compare-divider" hidden><button class="compare-handle" role="slider" aria-label="前后图片对比" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" tabindex="0">↔</button></div></div></div></div><p class="preview-error" role="status" hidden></p><div class="preview-nav" hidden><button data-nav="prev" aria-label="上一个任务的生成结果">‹ 上一张</button><span class="preview-count" aria-live="polite"></span><button data-nav="next" aria-label="下一个任务的生成结果">下一张 ›</button></div>';document.body.append(preview);
-let previewScale=1,previewMode='fit',drag,compareDrag=false,comparePosition=50,previewRequest=0,comparisonReady=false,comparisonFailed=false;
+preview=document.createElement('dialog');preview.id='local-preview';preview.setAttribute('aria-label','图片预览');preview.innerHTML='<div class="preview-tools"><div class="tool-group zoom-group"><button data-view="out" aria-label="缩小图片">−</button><span class="preview-zoom" aria-live="polite"></span><button data-view="in" aria-label="放大图片">＋</button><button data-view="fit" class="zoom-fit">适应窗口</button></div><div class="tool-group action-group"><button data-view="detail" class="preview-detail" aria-label="打开该任务详情">任务详情</button><button data-view="close" aria-label="关闭图片预览">×</button></div></div><div class="preview-meta"></div><div class="preview-review"></div><div class="preview-stage"><div class="preview-canvas"><div class="compare-frame"><img class="preview-result" alt="图片预览" decoding="async" draggable="false"><div class="compare-before" hidden><img alt="生成前的任务主图" decoding="async" draggable="false"></div><span class="compare-label before" hidden>生成前 · 主图</span><span class="compare-label after" hidden>生成后 · 结果</span><div class="compare-divider" hidden><button class="compare-handle" role="slider" aria-label="前后图片对比" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100" tabindex="0">↔</button></div></div></div></div><p class="preview-error" role="status" hidden></p><div class="preview-nav" hidden><button data-nav="prev" aria-label="上一个任务的生成结果">‹ 上一张</button><span class="preview-count" aria-live="polite"></span><button data-nav="next" aria-label="下一个任务的生成结果">下一张 ›</button></div>';document.body.append(preview);
+let previewScale=1,previewMode='fit',drag,compareDrag=false,comparePosition=100,previewRequest=0,comparisonReady=false,comparisonFailed=false;
 const compareFrame=preview.querySelector('.compare-frame'),compareBefore=preview.querySelector('.compare-before'),compareOriginal=compareBefore.querySelector('img'),compareDivider=preview.querySelector('.compare-divider'),compareHandle=preview.querySelector('.compare-handle');
 function compareVisible(visible){compareBefore.hidden=!visible;compareDivider.hidden=!visible;preview.querySelectorAll('.compare-label').forEach(el=>el.hidden=!visible);}
 function setComparison(value){
@@ -509,7 +585,7 @@ function setComparison(value){
 }
 
 const previewImage=preview.querySelector('.preview-result'),previewStage=preview.querySelector('.preview-stage'),previewError=preview.querySelector('.preview-error');
-function previewReady(ready){preview.querySelectorAll('[data-view]:not([data-view="close"])').forEach(b=>b.disabled=!ready);}
+function previewReady(ready){preview.querySelectorAll('[data-view]:not([data-view="close"]):not([data-view="detail"])').forEach(b=>b.disabled=!ready);}
 function scalePreview(value){
   if(!previewImage.naturalWidth||previewImage.hidden)return;
   previewMode=value===0?'fit':'manual';
@@ -518,8 +594,15 @@ function scalePreview(value){
   previewImage.style.width=Math.max(1,Math.floor(previewImage.naturalWidth*previewScale))+'px';
   previewImage.style.height=Math.max(1,Math.floor(previewImage.naturalHeight*previewScale))+'px';
   compareFrame.style.width=previewImage.style.width;compareFrame.style.height=previewImage.style.height;
-  preview.querySelector('.preview-zoom').textContent=Math.round(previewScale*100)+'%';
+  preview.querySelector('.preview-zoom').textContent=previewMode==='fit'?'':Math.round(previewScale*100)+'%';
   previewStage.scrollTop=0;previewStage.scrollLeft=0;
+}
+function findPreviewJob(jobId){
+  // The task list retains its current result even when it falls outside the recent job window.
+  return state.tasks.find(task=>task.resultJob?.id===jobId)?.resultJob
+    ?? state.jobs.find(job=>job.id===jobId)
+    ?? historyJobs.find(job=>job.id===jobId)
+    ?? null;
 }
 function previewSequenceFor(jobId){
   const withResults=list=>list.filter(t=>t.resultJob).map(t=>({task:t,job:t.resultJob}));
@@ -528,7 +611,7 @@ function previewSequenceFor(jobId){
     const wider=withResults(batchTasks());
     if(wider.some(x=>x.job.id===jobId))seq=wider;
     else{
-      const j=[...state.jobs,...historyJobs].find(j=>j.id===jobId);
+      const j=findPreviewJob(jobId);
       seq=j?[{task:state.tasks.find(t=>t.id===j.taskId)||null,job:j}]:[];
     }
   }
@@ -540,7 +623,7 @@ function refreshPreviewSequence(){
   const index=seq.findIndex(x=>x.job.id===previewJobId);
   if(index>=0){previewSequence=seq;previewIndex=index;}
   else{
-    const j=[...state.jobs,...historyJobs].find(j=>j.id===previewJobId);
+    const j=findPreviewJob(previewJobId);
     if(j){previewSequence=[{task:state.tasks.find(t=>t.id===j.taskId)||null,job:j}];previewIndex=0;}
   }
   updatePreviewNav();
@@ -559,12 +642,152 @@ function preloadNextResult(){
   const next=previewSequence[previewIndex+1];
   if(next?.job?.resultPath){const image=new Image();image.src=resultImageUrl(next.job);}
 }
+const canvasButton=document.createElement('button');
+canvasButton.type='button';
+canvasButton.className='preview-detail';
+canvasButton.textContent='转到 rhTV 画布';
+canvasButton.setAttribute('aria-expanded','false');
+canvasButton.setAttribute('aria-controls','preview-rhtv');
+canvasButton.hidden=true;
+preview.querySelector('[data-view="detail"]').after(canvasButton);
+const canvasPanel=document.createElement('section');
+canvasPanel.id='preview-rhtv';
+canvasPanel.setAttribute('aria-label','转到 rhTV 画布');
+canvasPanel.hidden=true;
+const canvasUrlFor=(id,force)=>'/api/rhtv?job='+encodeURIComponent(id)+(force?'&check=1':'');
+let canvasPoll;
+let canvasFolderMode=false;
+
+function canvasAccountNotice(info) {
+  const account=info.account;
+  if(!account||account.status==='ok'||account.status==='unavailable')return '';
+  return '<p class="rhtv-error" role="status">'+esc(account.message||'rhTV CLI 不可用，请先完成安装与登录。')+'</p>';
+}
+
+function renderCanvasBatch(info) {
+  const batch=info.batch;
+  const link=batch.url?'<a class="button small" href="'+esc(batch.url)+'" target="_blank" rel="noopener">打开需求画布</a>':'';
+  const status=batch.run;
+  const labels={ready:'已转入',legacy:'已有独立画布',invalid:'缺少可用素材或提示词'};
+  canvasPanel.innerHTML='<p><strong>转入整个需求</strong> · '+(batch.url?'加入已有画布':'创建需求画布')+'</p>'+
+    '<p>'+batch.count+' 条待转入 · '+batch.materials+' 张素材。每条任务的素材会发送到 RunningHub 国内站。</p>'+
+    '<ul>'+batch.rows.map(row=>'<li>'+esc(row.number||'任务')+' · '+(labels[row.status]||row.count+' 张素材')+'</li>').join('')+'</ul>'+
+    (status?'<p role="status">'+(status.status==='ready'?'批量转入完成':status.status==='paused'?'批量转入暂停':'正在转入 '+esc(status.task||''))+
+      ' · 已完成 '+status.done+'/'+status.total+(status.error?' · '+esc(status.error):'')+'</p>':'')+
+    (!info.busy&&batch.unverified?'<label><input type="checkbox" name="rhtv-unverified"> 缺少历史校验信息的记录使用现有原文件</label>':'')+
+    canvasAccountNotice(info)+
+    '<div class="rhtv-actions">'+(!info.busy&&batch.count?'<button type="button" data-rhtv-submit data-selection="'+esc(batch.selection)+'">'+
+      (status?.status==='paused'?'继续转入':batch.url?'加入画布':'创建画布并转入')+'</button>':'')+
+    link+'<button type="button" data-rhtv-single>返回单条</button></div>';
+}
+
+function renderCanvasPanel(jobId, info) {
+  if(info.busy)canvasPoll=setTimeout(()=>loadCanvasPanel(jobId),1800);
+  if(canvasFolderMode){renderCanvasBatch(info);return;}
+  const bulk='<button type="button" data-rhtv-folder>转入整个需求</button>';
+  const link=info.url?'<a class="button small" href="'+esc(info.url)+'" target="_blank" rel="noopener">打开 rhTV 画布</a>':'';
+  if(info.status==='ready'){
+    canvasPanel.innerHTML='<p role="status">素材、连线和提示词已就绪</p><div class="rhtv-actions">'+link+bulk+'</div>';
+    return;
+  }
+  if(info.status==='running'){
+    canvasPanel.innerHTML='<p role="status">'+esc(info.stage)+(info.stage==='上传素材'?' '+info.uploaded+'/'+info.total:'')+'…</p>'+
+      (info.batch.run?.status==='running'?'<div class="rhtv-actions">'+bulk+'</div>':'');
+    return;
+  }
+  const continuing=info.status==='paused';
+  canvasPanel.innerHTML='<p><strong>'+esc(info.taskNumber||'当前成品')+'</strong> · '+esc(info.model)+'</p>'+
+    (info.version?'<p>结果版本 · '+esc(info.version)+'</p>':'')+
+    '<p>以下素材将发送到 RunningHub 国内站。</p>'+
+    '<ol>'+info.materials.map(row=>'<li>'+esc(row.role)+' · '+esc(row.name)+'</li>').join('')+'</ol>'+
+    '<details><summary>查看发送提示词</summary><p>'+esc(info.prompt)+'</p></details>'+
+    (!continuing&&info.comparisonAvailable?'<label><input type="checkbox" name="rhtv-result"> 附带当前成品作对照</label>':'')+
+    (!continuing&&!info.historical?'<label><input type="checkbox" name="rhtv-unverified"> 该记录缺少历史校验信息，使用现有原文件</label>':'')+
+    (continuing&&info.error?'<p class="rhtv-error" role="status">'+esc(info.error)+'</p>':'')+
+    canvasAccountNotice(info)+
+    '<div class="rhtv-actions"><button type="button" class="primary" data-rhtv-submit'+(info.busy?' disabled':'')+'>'+
+    (continuing?'继续交接':info.url?'加入画布':'创建画布并转入') +'</button>'+
+    link+bulk+'<button type="button" data-rhtv-close>收起</button></div>';
+}
+
+let canvasPanelRequest=0;
+async function loadCanvasPanel(jobId, force=false) {
+  clearTimeout(canvasPoll);
+  const request=++canvasPanelRequest;
+  try {
+    const result=await api(canvasUrlFor(jobId,force));
+    if(request===canvasPanelRequest && previewJobId===jobId && !canvasPanel.hidden)renderCanvasPanel(jobId,result);
+  } catch(error) {
+    if(request===canvasPanelRequest && previewJobId===jobId && !canvasPanel.hidden)
+      canvasPanel.innerHTML='<p class="rhtv-error" role="status">'+esc(error.message)+'</p><button type="button" data-rhtv-refresh>重试查询</button>';
+  }
+}
+function resetCanvasPanel() {
+  clearTimeout(canvasPoll);
+  canvasPanelRequest++;
+  canvasFolderMode=false;
+  canvasPanel.hidden=true;
+  canvasButton.setAttribute('aria-expanded','false');
+}
+canvasButton.addEventListener('click',()=>{
+  if(!canvasPanel.hidden){resetCanvasPanel();return;}
+  canvasPanel.hidden=false;
+  canvasButton.setAttribute('aria-expanded','true');
+  canvasPanel.innerHTML='<p role="status">正在读取该版本的素材…</p>';
+  loadCanvasPanel(previewJobId,true);
+});
+canvasPanel.addEventListener('click',async event=>{
+  const button=event.target.closest('button');
+  if(!button)return;
+  if(button.hasAttribute('data-rhtv-close')){resetCanvasPanel();canvasButton.focus();return;}
+  const jobId=previewJobId;
+  if(button.hasAttribute('data-rhtv-folder')||button.hasAttribute('data-rhtv-single')){
+    canvasFolderMode=button.hasAttribute('data-rhtv-folder');
+    await loadCanvasPanel(jobId);
+    canvasPanel.querySelector('button')?.focus();
+    return;
+  }
+  if(button.hasAttribute('data-rhtv-refresh')){await loadCanvasPanel(jobId,true);return;}
+  if(!button.hasAttribute('data-rhtv-submit'))return;
+  const request=++canvasPanelRequest;
+  button.disabled=true;
+  try {
+    await api('/api/rhtv',{jobId,scope:canvasFolderMode?'folder':'job',selection:button.dataset.selection,
+      includeResult:canvasPanel.querySelector('[name="rhtv-result"]')?.checked===true,
+      acceptUnverified:canvasPanel.querySelector('[name="rhtv-unverified"]')?.checked===true});
+    if(request===canvasPanelRequest)await loadCanvasPanel(jobId);
+  } catch(error) {
+    if(request!==canvasPanelRequest)return;
+    canvasPanel.querySelector('.rhtv-submit-error')?.remove();
+    const message=document.createElement('p');
+    message.className='rhtv-error rhtv-submit-error';
+    message.setAttribute('role','alert');
+    message.textContent=error.message;
+    button.parentElement.before(message);
+    button.disabled=false;
+  }
+});
+
 function showPreview({jobId,taskId,image},opener){
-  const j=jobId?[...state.jobs,...historyJobs].find(j=>j.id===jobId):null;
+  resetCanvasPanel();
+  const j=jobId?findPreviewJob(jobId):null;
   const t=taskId?state.tasks.find(t=>t.id===taskId):null;
-  preview.querySelector('.preview-review').innerHTML=reviewControl(j);
-  preview.querySelector('.preview-meta').textContent=j?`${j.taskNumber} · ${j.providerName} · ${j.folderName} · ${j.resultPath}`:(t?.data.任务编号||'')+' · '+(t?.folder||'');
-  const request=++previewRequest;comparisonReady=false;comparisonFailed=false;compareVisible(false);setComparison(50);compareOriginal.removeAttribute('src');
+  preview.querySelector('.preview-review').innerHTML=previewReviewControl(j);
+  const metaNumber=j?.taskNumber||t?.data.任务编号||'',metaModel=j?.providerName||t?.providerName||'';
+  const metaFolder=j?.folderName||t?.folderName||'',metaFile=j?.resultPath||'';
+  preview.querySelector('.preview-meta').innerHTML=
+    '<div class="preview-heading"><strong>'+esc(metaNumber||'未命名任务')+'</strong>'+(metaModel?'<span class="preview-chip">'+esc(metaModel)+'</span>':'')+'</div>'+
+    '<div class="preview-facts">'+
+      '<div><span>需求文件夹</span><b>'+esc(metaFolder||'—')+'</b></div>'+
+      (metaFile?'<div><span>结果文件</span><b class="mono">'+esc(metaFile)+'</b></div>':'')+
+      (!metaFile&&!jobId&&image?'<div><span>查看素材</span><b>'+esc(image)+'</b></div>':'')+
+    '</div>';
+  const detailTaskId=jobId?(j?.taskId||null):taskId,detailAvailable=!!detailTaskId&&state.tasks.some(task=>task.id===detailTaskId);
+  canvasButton.hidden=isDemo||!state?.rhtvAvailable||!j||j.status!=='completed'||!((j.mappingCount??j.plan?.mapping?.length)||0);
+  preview.querySelector('.preview-meta').append(canvasPanel);
+  const detailButton=preview.querySelector('[data-view="detail"]');
+  detailButton.hidden=!detailAvailable;detailButton.disabled=!detailAvailable;previewTaskId=detailAvailable?detailTaskId:null;
+  const request=++previewRequest;comparisonReady=false;comparisonFailed=false;compareVisible(false);setComparison(100);compareOriginal.removeAttribute('src');
   previewMode='fit';preview.querySelector('.preview-zoom').textContent='';previewReady(false);previewError.hidden=false;previewError.textContent='正在加载图片…';previewImage.hidden=true;
   previewImage.onload=()=>{if(request!==previewRequest)return;previewImage.hidden=false;previewError.hidden=!comparisonFailed;if(comparisonFailed)previewError.textContent='任务主图不可访问，当前仅显示生成结果。';compareVisible(comparisonReady);previewReady(true);scalePreview(0);preloadNextResult();};
   previewImage.onerror=()=>{if(request!==previewRequest)return;compareVisible(false);previewImage.hidden=true;previewReady(false);previewError.hidden=false;previewError.textContent='图片不可访问，可能已移动、重命名或删除。请检查记录中的原路径与文件是否存在。';};
@@ -584,16 +807,16 @@ document.addEventListener('click',e=>{
   const link=e.target.closest('a[href]');if(!link)return;const url=new URL(link.href,location.href);if(url.origin!==location.origin||url.pathname!=='/viewer')return;e.preventDefault();
   showPreview({jobId:url.searchParams.get('job'),taskId:url.searchParams.get('task'),image:url.searchParams.get('image')},link);
 });
-preview.addEventListener('click',e=>{const navAction=e.target.closest('[data-nav]')?.dataset.nav;if(navAction==='prev'){navigatePreview(-1);return;}if(navAction==='next'){navigatePreview(1);return;}const action=e.target.closest('[data-view]')?.dataset.view;if(action==='close')preview.close();if(action==='fit')scalePreview(0);if(action==='actual')scalePreview(1);if(action==='in'||action==='out')scalePreview(Math.max(.001,Math.min(8,previewScale*(action==='in'?1.25:.8))));});
+preview.addEventListener('click',e=>{const navAction=e.target.closest('[data-nav]')?.dataset.nav;if(navAction==='prev'){navigatePreview(-1);return;}if(navAction==='next'){navigatePreview(1);return;}const action=e.target.closest('[data-view]')?.dataset.view;if(action==='detail'){const id=previewTaskId,opener=id?document.querySelector(`tr[data-task-id="${CSS.escape(id)}"] [data-action="detail"]`):null;preview.close();if(id)openDetail(id,false,opener||undefined).catch(error=>toast(error.message));return;}if(action==='close')preview.close();if(action==='fit')scalePreview(0);if(action==='in'||action==='out')scalePreview(Math.max(.001,Math.min(8,previewScale*(action==='in'?1.25:.8))));});
 new ResizeObserver(()=>{if(preview.open&&previewMode==='fit')scalePreview(0);}).observe(previewStage);
-preview.addEventListener('close',()=>{drag=null;compareDrag=false;previewRequest++;previewJobId=null;previewSequence=[];previewIndex=-1;restoreTaskPosition(preview);});
+preview.addEventListener('close',()=>{resetCanvasPanel();drag=null;compareDrag=false;previewRequest++;previewJobId=null;previewTaskId=null;previewSequence=[];previewIndex=-1;restoreTaskPosition(preview);});
 compareHandle.addEventListener('pointerdown',e=>{if(e.button!==0)return;e.stopPropagation();e.preventDefault();compareDrag=true;compareHandle.setPointerCapture(e.pointerId);});
 compareHandle.addEventListener('pointermove',e=>{if(!compareDrag)return;e.stopPropagation();const rect=compareFrame.getBoundingClientRect();setComparison((e.clientX-rect.left)/rect.width*100);});
 compareHandle.addEventListener('pointerup',e=>{compareDrag=false;e.stopPropagation();});compareHandle.addEventListener('pointercancel',()=>compareDrag=false);
 compareHandle.addEventListener('keydown',e=>{let value=comparePosition;if(e.key==='ArrowLeft')value-=e.shiftKey?10:1;else if(e.key==='ArrowRight')value+=e.shiftKey?10:1;else if(e.key==='Home')value=0;else if(e.key==='End')value=100;else return;e.preventDefault();e.stopPropagation();setComparison(value);});
 document.addEventListener('keydown',e=>{
   if(!preview?.open||!previewJobId)return;
-  if(e.target.closest?.('.compare-handle'))return;
+  if(e.target.closest?.('.compare-handle, #preview-rhtv'))return;
   if(e.key==='ArrowLeft'){e.preventDefault();navigatePreview(-1);}
   else if(e.key==='ArrowRight'){e.preventDefault();navigatePreview(1);}
 });

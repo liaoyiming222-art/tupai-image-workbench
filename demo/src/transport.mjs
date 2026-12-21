@@ -2,7 +2,7 @@ import {latestResults,qualityReport,preparationReport} from '../../lib/quality.m
 import {planTask} from '../../lib/task-plan.mjs';
 import {defaultProviders,MODEL_BINDINGS} from '../../lib/catalog.mjs';
 import {reportJobs,dashboard} from '../../lib/reporting.mjs';
-import {DEFAULT_RESOLUTION,withResolution,setTaskResolutions} from '../../lib/resolution.mjs';
+import {DEFAULT_RESOLUTION,withResolution,setTaskResolutions,taskProvider} from '../../lib/resolution.mjs';
 export const isDemo=true;
 const root='/示例需求',profiles=defaultProviders();
 let preparation,reviews;
@@ -14,12 +14,13 @@ function createTask(i){
  const folderName=names[i<2?0:1],category=i%2?'局部重绘-gpt':'局部重绘-Gemini';
  return{id:'demo-task-'+i,folder:root+'/'+folderName,folderName,fingerprint:'demo-'+i,errors:[],assets:{图片1:'演示主图',图片3:'演示参考图'},data:{任务编号:'T00'+(i%2+1),处理分类:category,要处理的图片:'图片1',参考图编号:['图片3'],具体要求:i%2?'扩图，保持@图片1中的桌子在画面中心，窗帘形状参考@图片3。':'保持@图片1的原视角，将窗帘替换为白色，窗帘形状参考@图片3。',输出比例:i%2?'16:9':null}};
 }
-function provider(t,choice='auto'){return withResolution(profiles.find(p=>p.id===(t.modelChoice||(choice==='auto'?MODEL_BINDINGS[t.data.处理分类]:choice))),t,defaultResolution);}
+function provider(t,choice='auto'){return withResolution(taskProvider(t,profiles,MODEL_BINDINGS,choice,jobs.findLast(j=>j.taskId===t.id&&j.status!=='cancelled')),t,defaultResolution);}
 function jobFor(t,choice='auto'){
  const p=provider(t,choice),date=new Date().toISOString();
  return{id:'demo-job-'+(++serial),taskId:t.id,taskNumber:t.data.任务编号,folder:t.folder,folderName:t.folderName,category:t.data.处理分类,provider:p,resolution:p.params.resolution,providerName:p.name,batchId:currentBatchId,submissionCount:1,savedCount:0,status:'queued',createdAt:date,updatedAt:date,plan:planTask(t,p),remoteId:'',resultPath:'',resultCount:0,error:'',canResume:false};
 }
 function reset(){
+ jobs=[];
  priority.clear();
  preparation={events:{},categories:['窗帘调整','画面扩展']};reviews={};
  serial=0;defaultResolution=DEFAULT_RESOLUTION;hasKey=true;paused=true;tasks=Array.from({length:4},(_,i)=>createTask(i));
@@ -107,7 +108,7 @@ export async function request(route,body){
   if(members.length){currentBatchId='demo-import-'+(batches.length+1);batches.push({id:currentBatchId,name:'示例导入 '+batches.length,paths:chosen,taskIds:members});}
   return{folders:folders.size,added,updated,warnings:folders.size?[]:['请选择演示中的示例目录。']};
  }
- if(action==='/api/resolution'){const result=setTaskResolutions(tasks,jobs,body);if(body.all)defaultResolution=body.resolution;return result;}
+ if(action==='/api/resolution'){const result=setTaskResolutions(tasks,jobs,body,profiles,MODEL_BINDINGS);if(body.all)defaultResolution=body.resolution;return result;}
  if(action==='/api/task-model'){const t=tasks.find(t=>t.id===body.id);if(!t)throw Error('演示任务不存在');if(!profiles.some(p=>p.id===body.model))throw Error('请选择有效的生图模型');if(jobs.some(j=>j.taskId===t.id&&['queued','uploading','submitting','polling','saving'].includes(j.status)))throw Error('任务执行中，不能更改模型');t.modelChoice=body.model;return{ok:true};}
  if(action==='/api/task-ratio'){const t=tasks.find(t=>t.id===body.id);if(!t)throw Error('演示任务不存在');if(body.ratio!=='auto'&&body.ratio!=='adaptive'&&!/^\d{1,2}:\d{1,2}$/.test(body.ratio||''))throw Error('请选择有效的输出比例');if(jobs.some(j=>j.taskId===t.id&&['queued','uploading','submitting','polling','saving'].includes(j.status)))throw Error('任务执行中，不能更改输出比例');t.ratioChoice=body.ratio;return{ok:true};}
  if(action==='/api/account'){hasKey=!body.clearKey;return{ok:true};}

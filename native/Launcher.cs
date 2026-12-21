@@ -13,7 +13,7 @@ using System.Windows.Forms;
 internal static class Launcher {
  static readonly string Root=AppDomain.CurrentDomain.BaseDirectory;
  const string Url="http://127.0.0.1:5137";
- const int ApiRevision=16;
+ const int ApiRevision=20;
  static readonly object LogLock=new object();
  [DllImport("user32.dll")] static extern IntPtr GetProcessWindowStation();
  [DllImport("user32.dll")] static extern IntPtr GetThreadDesktop(uint thread);

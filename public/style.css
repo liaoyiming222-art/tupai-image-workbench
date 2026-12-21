@@ -8,7 +8,7 @@ select.task-model{height:20px;font-size:11px;line-height:1;padding:0 2px;max-wid
 #local-preview{box-sizing:border-box;width:94vw;height:90vh;max-width:1800px;max-height:94vh;overflow:hidden;padding:16px;background:#f7f9f4}
 #local-preview[open]{display:flex;flex-direction:column;gap:10px}
 #local-preview .preview-tools{flex:none;display:flex;gap:8px;align-items:center;justify-content:flex-end;flex-wrap:wrap}
-#local-preview .preview-meta{flex:none;max-height:60px;overflow:auto;margin:0;font-size:12px;overflow-wrap:anywhere}
+#local-preview .preview-meta{flex:none;margin:0;font-size:12px;overflow-wrap:anywhere}
 #local-preview .preview-stage{flex:1;min-height:0;min-width:0;height:auto;display:block;overflow:auto;cursor:grab;touch-action:none}
 #local-preview .preview-canvas{width:max-content;min-width:100%;min-height:100%;display:grid;place-items:center}
 #local-preview .preview-stage img{display:block;max-width:none;max-height:none;object-fit:contain;user-select:none}
